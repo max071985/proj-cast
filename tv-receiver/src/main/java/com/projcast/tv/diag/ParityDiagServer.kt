@@ -294,6 +294,8 @@ class ParityDiagServer(
                 "pause" -> playbackManager.pause()
                 "toggle" -> playbackManager.togglePlayPause()
                 "stop" -> playbackManager.stop()
+                "refresh" -> playbackManager.refreshStream()
+                "live" -> playbackManager.jumpToLive()
                 "seek" -> req.value?.let { playbackManager.seekTo(it) }
                 "seek_by" -> req.value?.let { playbackManager.seekBy(it) }
                 "volume" -> req.value?.let { playbackManager.setVolumePercent(it.toInt()) }

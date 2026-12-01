@@ -372,6 +372,21 @@ class PlaybackManager(
         syncStateFromPlayer(exo)
     }
 
+    fun jumpToLive() {
+        val exo = player ?: return
+        exo.seekToDefaultPosition()
+        exo.playWhenReady = true
+        syncStateFromPlayer(exo)
+    }
+
+    fun refreshStream() {
+        val raw = lastRawInput ?: return
+        val parsed = MediaUrlParser.parse(raw) ?: return
+        retryCount = 0
+        val resumePos = if (_state.value.isLive) 0L else (player?.currentPosition?.coerceAtLeast(0L) ?: 0L)
+        loadTarget(parsed, raw, resumePos)
+    }
+
     fun setVolumePercent(percent: Int) {
         val clamped = percent.coerceIn(0, 100)
         val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)

@@ -138,6 +138,8 @@
         <button class="ghost" onclick="sendCtrl('seek_by', -10000)">-10s</button>
         <button id="btnPlayPause" onclick="sendCtrl('toggle')">Play / Pause</button>
         <button class="ghost" onclick="sendCtrl('seek_by', 10000)">+10s</button>
+        <button id="btnGoLive" class="red hidden" onclick="sendCtrl('live')">LIVE</button>
+        <button class="ghost" onclick="sendCtrl('refresh')">Refresh Stream</button>
         <button class="red" onclick="sendCtrl('stop')">Stop</button>
       </div>
 
@@ -243,6 +245,7 @@
 
     document.getElementById('btnQ1080').className = s.maxHeight === 1080 ? '' : 'ghost';
     document.getElementById('btnQ720').className = s.maxHeight === 720 ? '' : 'ghost';
+    document.getElementById('btnGoLive').classList.toggle('hidden', !s.isLive);
   }
 
   async function castUrl(url) {
