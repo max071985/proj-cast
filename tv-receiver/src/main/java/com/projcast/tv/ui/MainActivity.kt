@@ -34,6 +34,7 @@ class MainActivity : AppCompatActivity() {
 
     private var lastQrUrl: String? = null
     private var osdHideJob: Job? = null
+    private var lastRenderedStatus: String = PlaybackState.STATUS_IDLE
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -152,6 +153,8 @@ class MainActivity : AppCompatActivity() {
         binding.layoutPlayer.visibility = if (isIdle) View.GONE else View.VISIBLE
 
         if (isIdle) {
+            lastRenderedStatus = state.status
+            osdHideJob?.cancel()
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             binding.btnRefresh.requestFocus()
             return
@@ -168,11 +171,14 @@ class MainActivity : AppCompatActivity() {
         }
         binding.tvOsdMeta.text = meta
 
-        if (state.status == PlaybackState.STATUS_PLAYING) {
-            showOsdTemporarily()
-        } else {
+        if (state.status != lastRenderedStatus) {
             osdHideJob?.cancel()
-            binding.layoutOsd.visibility = View.VISIBLE
+            binding.layoutOsd.visibility = if (state.status == PlaybackState.STATUS_PLAYING) {
+                View.GONE
+            } else {
+                View.VISIBLE
+            }
+            lastRenderedStatus = state.status
         }
     }
 
@@ -180,7 +186,7 @@ class MainActivity : AppCompatActivity() {
         binding.layoutOsd.visibility = View.VISIBLE
         osdHideJob?.cancel()
         osdHideJob = lifecycleScope.launch {
-            delay(4000L)
+            delay(3000L)
             if (playbackManager.state.value.status == PlaybackState.STATUS_PLAYING) {
                 binding.layoutOsd.visibility = View.GONE
             }
