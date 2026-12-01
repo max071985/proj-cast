@@ -12,12 +12,13 @@ android {
         applicationId = "com.projcast.tv"
         minSdk = 26
         targetSdk = 33
-        versionCode = 3
-        versionName = "0.3.0-dial-lounge"
+        versionCode = 4
+        versionName = "0.4.0-hardened"
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

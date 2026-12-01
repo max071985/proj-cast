@@ -102,6 +102,12 @@ class SsdpDialResponder(
         }
     }
 
+    fun rebind() {
+        stop()
+        _stats.update { it.copy(rebindCount = it.rebindCount + 1) }
+        start()
+    }
+
     fun stop() {
         job?.cancel()
         job = null

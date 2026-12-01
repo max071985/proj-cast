@@ -50,6 +50,7 @@ data class SsdpStats(
     val totalPackets: Long = 0,
     val dialSearchCount: Long = 0,
     val responsesSent: Long = 0,
+    val rebindCount: Long = 0,
     val lastSenderIp: String? = null,
     val lastSearchTarget: String? = null,
     val error: String? = null

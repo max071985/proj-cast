@@ -94,6 +94,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
+                    runtime.networkMonitor.currentIpv4.collect {
+                        renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+                    }
+                }
+                launch {
                     playbackManager.state.collect { state ->
                         renderPlaybackState(state)
                     }
@@ -246,7 +251,7 @@ class MainActivity : AppCompatActivity() {
             appendLine(ifaceLines)
             appendLine(
                 "SSDP Bound : ${diag.ssdp.socketBound} (pkts=${diag.ssdp.totalPackets}, " +
-                    "dial=${diag.ssdp.dialSearchCount}, replies=${diag.ssdp.responsesSent})"
+                    "dial=${diag.ssdp.dialSearchCount}, replies=${diag.ssdp.responsesSent}, rebinds=${diag.ssdp.rebindCount})"
             )
             diag.ssdp.error?.let { appendLine("SSDP Error : $it") }
             appendLine()

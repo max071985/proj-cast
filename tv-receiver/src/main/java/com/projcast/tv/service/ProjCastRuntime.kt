@@ -40,6 +40,12 @@ class ProjCastRuntime private constructor(context: Context) {
             ).show()
         }
     )
+    val networkMonitor = NetworkMonitor(appContext) { newIp ->
+        if (!newIp.isNullOrBlank()) {
+            ssdpResponder.rebind()
+            loungeClient.reconnectNow()
+        }
+    }
 
     @Volatile
     private var started = false
@@ -48,6 +54,7 @@ class ProjCastRuntime private constructor(context: Context) {
     fun ensureStarted() {
         if (started) return
         started = true
+        networkMonitor.start()
         ssdpResponder.start()
         loungeClient.start()
         diagServer.start()

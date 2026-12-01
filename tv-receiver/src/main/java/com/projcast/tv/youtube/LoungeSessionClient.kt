@@ -100,6 +100,14 @@ class LoungeSessionClient(
         startStateSyncLoop()
     }
 
+    fun reconnectNow() {
+        sessionJob?.cancel()
+        sessionJob = scope.launch {
+            runConnectionLoop()
+        }
+        startStateSyncLoop()
+    }
+
     fun stop() {
         sessionJob?.cancel()
         sessionJob = null
