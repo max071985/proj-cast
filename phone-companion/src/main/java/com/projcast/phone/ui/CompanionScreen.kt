@@ -1,0 +1,875 @@
+package com.projcast.phone.ui
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Cast
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.LiveTv
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tv
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.projcast.phone.data.ConfigPayload
+import com.projcast.phone.data.ConnectionStatus
+import com.projcast.phone.data.PlaybackState
+import com.projcast.phone.data.ProjectorClient
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CompanionScreen(client: ProjectorClient) {
+    val projectorIp by client.projectorIp.collectAsState()
+    val connStatus by client.connectionStatus.collectAsState()
+    val state by client.playbackState.collectAsState()
+    val favorites by client.favorites.collectAsState()
+    val config by client.config.collectAsState()
+
+    val snackbarHostState = remember { SnackbarHostState() }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var showAddFavoriteDialog by remember { mutableStateOf(false) }
+    var streamInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        client.snackbarMessage.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "ProjCast",
+                            fontWeight = FontWeight.Bold
+                        )
+                        ConnectionPill(
+                            status = connStatus,
+                            ip = projectorIp,
+                            onClick = {
+                                if (connStatus == ConnectionStatus.OFFLINE) {
+                                    client.discoverAndConnect()
+                                } else {
+                                    showSettingsSheet = true
+                                }
+                            }
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { showSettingsSheet = true }) {
+                        Icon(Icons.Rounded.Settings, contentDescription = "Settings")
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            NowPlayingCard(
+                state = state,
+                connected = connStatus == ConnectionStatus.CONNECTED,
+                onControl = { action, value -> client.sendControl(action, value) }
+            )
+
+            CastStreamCard(
+                input = streamInput,
+                onInputChange = { streamInput = it },
+                onCast = {
+                    if (streamInput.isNotBlank()) {
+                        client.queueOrPlay(streamInput)
+                        streamInput = ""
+                    }
+                }
+            )
+
+            FavoritesCard(
+                favorites = favorites,
+                onPlayFavorite = { channel -> client.queueOrPlay(channel) },
+                onRemoveFavorite = { channel -> client.removeFavorite(channel) },
+                onOpenAddDialog = { showAddFavoriteDialog = true }
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+
+    if (showAddFavoriteDialog) {
+        AddFavoriteDialog(
+            onDismiss = { showAddFavoriteDialog = false },
+            onAdd = { channel ->
+                client.addFavorite(channel)
+                showAddFavoriteDialog = false
+            }
+        )
+    }
+
+    if (showSettingsSheet) {
+        SettingsBottomSheet(
+            currentIp = projectorIp.orEmpty(),
+            config = config,
+            onDismiss = { showSettingsSheet = false },
+            onScanLan = {
+                client.discoverAndConnect()
+                showSettingsSheet = false
+            },
+            onConnectManualIp = { ip ->
+                client.setManualIp(ip)
+            },
+            onSaveConfig = { updated ->
+                client.saveConfig(updated)
+            }
+        )
+    }
+}
+
+@Composable
+private fun ConnectionPill(
+    status: ConnectionStatus,
+    ip: String?,
+    onClick: () -> Unit
+) {
+    val (dotColor, label) = when (status) {
+        ConnectionStatus.CONNECTED -> Color(0xFF22C55E) to (ip ?: "Connected")
+        ConnectionStatus.SEARCHING -> Color(0xFFF59E0B) to "Searching..."
+        ConnectionStatus.OFFLINE -> Color(0xFFEF4444) to "Offline · Tap"
+    }
+
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (status == ConnectionStatus.SEARCHING) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(10.dp),
+                    strokeWidth = 2.dp,
+                    color = dotColor
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
+private fun NowPlayingCard(
+    state: PlaybackState,
+    connected: Boolean,
+    onControl: (String, Long?) -> Unit
+) {
+    val isIdle = state.status == PlaybackState.STATUS_IDLE
+    var volSlider by remember(state.volumePercent) { mutableFloatStateOf(state.volumePercent.toFloat()) }
+    var isDraggingVol by remember { mutableStateOf(false) }
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (isIdle) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Rounded.Tv,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = if (connected) "Projector Ready" else "Waiting for Projector",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Pick a Twitch channel below or Share from the Twitch app",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (state.isLive) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0xFFDC2626)
+                            ) {
+                                Text(
+                                    text = "LIVE",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ) {
+                            Text(
+                                text = state.status,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+
+                    FilterChip(
+                        selected = true,
+                        onClick = {
+                            val next = if (state.maxHeight <= 720) 1080L else 720L
+                            onControl("quality", next)
+                        },
+                        label = { Text("${state.maxHeight}p") }
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = state.title.ifBlank { "Playing Stream" },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (state.subtitle.isNotBlank()) {
+                        Text(
+                            text = state.subtitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (!state.error.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = state.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                if (!state.isLive && state.durationMs > 0L) {
+                    var seekSlider by remember(state.positionMs) {
+                        mutableFloatStateOf(state.positionMs.toFloat())
+                    }
+                    var isSeeking by remember { mutableStateOf(false) }
+
+                    Column {
+                        Slider(
+                            value = if (isSeeking) seekSlider else state.positionMs.toFloat(),
+                            onValueChange = {
+                                isSeeking = true
+                                seekSlider = it
+                            },
+                            onValueChangeFinished = {
+                                isSeeking = false
+                                onControl("seek", seekSlider.toLong())
+                            },
+                            valueRange = 0f..state.durationMs.toFloat().coerceAtLeast(1f)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = formatDuration(
+                                    if (isSeeking) seekSlider.toLong() else state.positionMs
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = formatDuration(state.durationMs),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (state.isLive) {
+                        FilledTonalIconButton(
+                            onClick = { onControl("refresh", null) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Refresh Stream")
+                        }
+                    } else {
+                        FilledTonalIconButton(
+                            onClick = { onControl("seek_by", -10_000L) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Replay10, contentDescription = "Back 10s")
+                        }
+                    }
+
+                    FilledIconButton(
+                        onClick = { onControl("toggle", null) },
+                        modifier = Modifier.size(62.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (state.status == PlaybackState.STATUS_PLAYING) {
+                                Icons.Rounded.Pause
+                            } else {
+                                Icons.Rounded.PlayArrow
+                            },
+                            contentDescription = "Play or Pause",
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+
+                    if (state.isLive) {
+                        FilledTonalIconButton(
+                            onClick = { onControl("live", null) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.LiveTv, contentDescription = "Jump to Live")
+                        }
+                    } else {
+                        FilledTonalIconButton(
+                            onClick = { onControl("seek_by", 10_000L) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(Icons.Rounded.Forward10, contentDescription = "Forward 10s")
+                        }
+                    }
+
+                    FilledTonalIconButton(
+                        onClick = { onControl("stop", null) },
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.18f),
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Stop, contentDescription = "Stop")
+                    }
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Rounded.VolumeUp,
+                    contentDescription = "Projector Volume",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Slider(
+                    value = if (isDraggingVol) volSlider else state.volumePercent.toFloat(),
+                    onValueChange = {
+                        isDraggingVol = true
+                        volSlider = it
+                    },
+                    onValueChangeFinished = {
+                        isDraggingVol = false
+                        onControl("volume", volSlider.toLong())
+                    },
+                    valueRange = 0f..100f,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${(if (isDraggingVol) volSlider else state.volumePercent.toFloat()).toInt()}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.width(40.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CastStreamCard(
+    input: String,
+    onInputChange: (String) -> Unit,
+    onCast: () -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
+
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Cast Twitch or Stream URL",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            OutlinedTextField(
+                value = input,
+                onValueChange = onInputChange,
+                singleLine = true,
+                placeholder = { Text("Channel name, twitch.tv/..., or .m3u8 URL") },
+                trailingIcon = {
+                    Row {
+                        if (input.isNotEmpty()) {
+                            IconButton(onClick = { onInputChange("") }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear")
+                            }
+                        } else {
+                            IconButton(onClick = {
+                                val clip = clipboard.getText()?.text?.trim().orEmpty()
+                                if (clip.isNotEmpty()) onInputChange(clip)
+                            }) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste")
+                            }
+                        }
+                    }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = {
+                    focusManager.clearFocus()
+                    onCast()
+                }),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Button(
+                onClick = {
+                    focusManager.clearFocus()
+                    onCast()
+                },
+                enabled = input.isNotBlank(),
+                shape = RoundedCornerShape(14.dp),
+                contentPadding = PaddingValues(vertical = 14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.Cast, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Cast to Projector", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FavoritesCard(
+    favorites: List<String>,
+    onPlayFavorite: (String) -> Unit,
+    onRemoveFavorite: (String) -> Unit,
+    onOpenAddDialog: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Favorite Twitch Channels",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                FilledTonalButton(
+                    onClick = onOpenAddDialog,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Add")
+                }
+            }
+
+            if (favorites.isEmpty()) {
+                Text(
+                    text = "Save your go-to Twitch streamers for 1-tap casting.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (channel in favorites) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable { onPlayFavorite(channel) }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                            ) {
+                                Text(
+                                    text = channel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                                IconButton(
+                                    onClick = { onRemoveFavorite(channel) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "Remove $channel",
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddFavoriteDialog(
+    onDismiss: () -> Unit,
+    onAdd: (String) -> Unit
+) {
+    var channelText by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add Favorite Channel") },
+        text = {
+            OutlinedTextField(
+                value = channelText,
+                onValueChange = { channelText = it },
+                singleLine = true,
+                placeholder = { Text("Twitch username (e.g. shroud)") },
+                modifier = Modifier.fillMaxWidth()
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { onAdd(channelText) },
+                enabled = channelText.isNotBlank()
+            ) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsBottomSheet(
+    currentIp: String,
+    config: ConfigPayload?,
+    onDismiss: () -> Unit,
+    onScanLan: () -> Unit,
+    onConnectManualIp: (String) -> Unit,
+    onSaveConfig: (ConfigPayload) -> Unit
+) {
+    var ipText by remember(currentIp) { mutableStateOf(currentIp) }
+    var maxHeight by remember(config) { mutableStateOf(config?.maxHeight ?: 1080) }
+    var clientId by remember(config) { mutableStateOf(config?.twitchClientId.orEmpty()) }
+    var sha256 by remember(config) { mutableStateOf(config?.twitchSha256Hash.orEmpty()) }
+    var showAdvanced by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = "Projector & Stream Settings",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+
+            OutlinedTextField(
+                value = ipText,
+                onValueChange = { ipText = it },
+                label = { Text("Projector IP Address") },
+                placeholder = { Text("10.0.0.33") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = onScanLan,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Auto-Scan LAN")
+                }
+                Button(
+                    onClick = { onConnectManualIp(ipText) },
+                    enabled = ipText.isNotBlank(),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Connect IP")
+                }
+            }
+
+            if (config != null) {
+                Text(
+                    text = "Max Stream Quality",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FilterChip(
+                        selected = maxHeight == 1080,
+                        onClick = { maxHeight = 1080 },
+                        label = { Text("1080p") }
+                    )
+                    FilterChip(
+                        selected = maxHeight <= 720,
+                        onClick = { maxHeight = 720 },
+                        label = { Text("720p (Low RAM)") }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAdvanced = !showAdvanced }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Advanced Twitch GQL Config",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Icon(
+                        imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null
+                    )
+                }
+
+                AnimatedVisibility(visible = showAdvanced) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = clientId,
+                            onValueChange = { clientId = it },
+                            label = { Text("Twitch Client-ID") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = sha256,
+                            onValueChange = { sha256 = it },
+                            label = { Text("Persisted Query SHA-256") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = {
+                        onSaveConfig(
+                            ConfigPayload(
+                                maxHeight = maxHeight,
+                                twitchClientId = clientId,
+                                twitchSha256Hash = sha256
+                            )
+                        )
+                        onDismiss()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors()
+                ) {
+                    Text("Save Stream Settings")
+                }
+            }
+        }
+    }
+}
+
+private fun formatDuration(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val hrs = totalSec / 3600L
+    val mins = (totalSec % 3600L) / 60L
+    val secs = totalSec % 60L
+    return if (hrs > 0L) {
+        String.format(java.util.Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+    } else {
+        String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+    }
+}

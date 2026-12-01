@@ -1,0 +1,56 @@
+package com.projcast.phone.data
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class PlaybackState(
+    val status: String = STATUS_IDLE,
+    val title: String = "",
+    val subtitle: String = "",
+    val sourceType: String = "",
+    val currentVideoId: String? = null,
+    val isLive: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val volumePercent: Int = 100,
+    val maxHeight: Int = 1080,
+    val error: String? = null
+) {
+    companion object {
+        const val STATUS_IDLE = "IDLE"
+        const val STATUS_LOADING = "LOADING"
+        const val STATUS_BUFFERING = "BUFFERING"
+        const val STATUS_PLAYING = "PLAYING"
+        const val STATUS_PAUSED = "PAUSED"
+        const val STATUS_ERROR = "ERROR"
+    }
+}
+
+@Serializable
+data class PlayRequest(
+    val url: String
+)
+
+@Serializable
+data class ControlRequest(
+    val action: String,
+    val value: Long? = null
+)
+
+@Serializable
+data class FavoriteRequest(
+    val channel: String
+)
+
+@Serializable
+data class ConfigPayload(
+    val maxHeight: Int,
+    val twitchClientId: String,
+    val twitchSha256Hash: String
+)
+
+enum class ConnectionStatus {
+    SEARCHING,
+    CONNECTED,
+    OFFLINE
+}

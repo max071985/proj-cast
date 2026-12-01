@@ -17,3 +17,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "proj-cast"
 include(":tv-receiver")
+include(":phone-companion")
