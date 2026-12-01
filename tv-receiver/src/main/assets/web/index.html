@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>ProjCast Remote &amp; Launcher</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --card: #151c28;
+      --border: #253042;
+      --text: #e6edf3;
+      --muted: #94a3b8;
+      --accent: #3b82f6;
+      --green: #16a34a;
+      --red: #dc2626;
+      --purple: #7c3aed;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    .wrap { max-width: 640px; margin: 0 auto; }
+    h1 { font-size: 20px; margin: 0 0 12px 0; color: #60a5fa; display: flex; justify-content: space-between; align-items: center; }
+    .badge { font-size: 12px; padding: 3px 8px; border-radius: 99px; background: #1e293b; color: #93c5fd; }
+    .badge.live { background: #dc2626; color: #fff; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .card h2 { font-size: 15px; margin: 0 0 10px 0; color: #cbd5e1; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input[type="text"] {
+      flex: 1;
+      min-width: 180px;
+      padding: 11px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #0d131c;
+      color: var(--text);
+      font-size: 15px;
+    }
+    button {
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: none;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button.green { background: var(--green); }
+    button.red { background: var(--red); }
+    button.purple { background: var(--purple); }
+    button.ghost { background: #1e293b; color: #cbd5e1; border: 1px solid var(--border); }
+    .fav-chip {
+      display: inline-flex;
+      align-items: center;
+      background: #1e1b4b;
+      border: 1px solid #4c1d95;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .fav-chip button.play { background: transparent; padding: 8px 12px; color: #e9d5ff; }
+    .fav-chip button.del { background: transparent; padding: 8px 9px; color: #f87171; border-left: 1px solid #4c1d95; }
+    .slider-row { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-size: 13px; color: var(--muted); }
+    input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .muted { color: var(--muted); font-size: 13px; }
+    .err { color: #f87171; font-size: 13px; margin-top: 6px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tabs button { flex: 1; }
+    .hidden { display: none; }
+    pre {
+      background: #090d14;
+      padding: 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      overflow-x: auto;
+      max-height: 260px;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>
+    <span>ProjCast Remote</span>
+    <span id="wsBadge" class="badge">Connecting...</span>
+  </h1>
+
+  <div class="tabs">
+    <button id="tabCastBtn" onclick="showTab('cast')">Cast &amp; Remote</button>
+    <button id="tabSysBtn" class="ghost" onclick="showTab('sys')">System &amp; OTA</button>
+  </div>
+
+  <div id="tabCast">
+    <div class="card">
+      <h2>Cast Twitch / YouTube / Stream URL</h2>
+      <div class="row">
+        <input id="playInput" type="text" placeholder="Twitch channel, twitch.tv/..., or youtube.com/..." onkeydown="if(event.key==='Enter')castInput()" />
+        <button class="green" onclick="castInput()">Cast Now</button>
+      </div>
+      <div id="castMsg" class="muted" style="margin-top:6px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Favorite Twitch Channels</h2>
+      <div class="row" style="margin-bottom:10px;">
+        <input id="favInput" type="text" placeholder="Add Twitch username (e.g. shroud)" onkeydown="if(event.key==='Enter')addFav()" />
+        <button class="purple" onclick="addFav()">Save</button>
+      </div>
+      <div id="favList" class="row"></div>
+    </div>
+
+    <div class="card">
+      <h2>
+        Now Playing
+        <span id="statusBadge" class="badge" style="margin-left:8px;">IDLE</span>
+      </h2>
+      <div id="npTitle" style="font-weight:600; font-size:16px;">Nothing playing</div>
+      <div id="npSub" class="muted" style="margin-top:2px;">Paste a link or tap a favorite above</div>
+      <div id="npErr" class="err"></div>
+
+      <div class="slider-row">
+        <span id="timePos">0:00</span>
+        <input id="seekBar" type="range" min="0" max="100" value="0" onchange="seekToVal(this.value)" />
+        <span id="timeDur">0:00</span>
+      </div>
+
+      <div class="row" style="margin-top:12px;">
+        <button class="ghost" onclick="sendCtrl('seek_by', -10000)">-10s</button>
+        <button id="btnPlayPause" onclick="sendCtrl('toggle')">Play / Pause</button>
+        <button class="ghost" onclick="sendCtrl('seek_by', 10000)">+10s</button>
+        <button class="red" onclick="sendCtrl('stop')">Stop</button>
+      </div>
+
+      <div class="slider-row">
+        <span>Vol <b id="volVal">100</b>%</span>
+        <input id="volBar" type="range" min="0" max="100" value="100" oninput="document.getElementById('volVal').textContent=this.value" onchange="sendCtrl('volume', parseInt(this.value))" />
+        <button id="btnQ1080" class="ghost" onclick="sendCtrl('quality', 1080)">1080p</button>
+        <button id="btnQ720" class="ghost" onclick="sendCtrl('quality', 720)">720p</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="tabSys" class="hidden">
+    <div class="card">
+      <h2>Push APK Update (OTA)</h2>
+      <div class="row">
+        <input type="file" id="apkFile" accept=".apk" />
+        <button class="green" onclick="pushUpdate()">Upload &amp; Install</button>
+      </div>
+      <div id="otaStatus" class="muted" style="margin-top:8px;"></div>
+    </div>
+
+    <div class="card">
+      <h2>Twitch GQL Config (Runtime Override)</h2>
+      <div class="muted" style="margin-bottom:8px;">Update if Twitch ever rotates its Client-ID or persisted query hash.</div>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="cfgClientId" type="text" placeholder="Client-ID" />
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="cfgHash" type="text" placeholder="PlaybackAccessToken SHA256" />
+        <button onclick="saveConfig()">Save Config</button>
+      </div>
+      <div id="cfgStatus" class="muted"></div>
+    </div>
+
+    <div class="card">
+      <h2>Projector Diagnostics &amp; Settings</h2>
+      <div class="row" style="margin-bottom:10px;">
+        <button class="ghost" onclick="loadDiag()">Refresh /diag</button>
+        <button class="ghost" onclick="copyDiag()">Copy JSON</button>
+        <button class="ghost" onclick="openSetting('install-perms')">Install Perms</button>
+        <button class="ghost" onclick="openSetting('dev')">Dev Options</button>
+      </div>
+      <pre id="diagJson">Tap "Refresh /diag" to load...</pre>
+    </div>
+  </div>
+</div>
+
+<script>
+  let ws;
+  let lastState = {};
+
+  function showTab(name) {
+    document.getElementById('tabCast').classList.toggle('hidden', name !== 'cast');
+    document.getElementById('tabSys').classList.toggle('hidden', name !== 'sys');
+    document.getElementById('tabCastBtn').className = name === 'cast' ? '' : 'ghost';
+    document.getElementById('tabSysBtn').className = name === 'sys' ? '' : 'ghost';
+    if (name === 'sys') { loadDiag(); loadConfig(); }
+  }
+
+  function connectWs() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(proto + '//' + location.host + '/ws/control');
+    ws.onopen = () => {
+      document.getElementById('wsBadge').textContent = 'Connected';
+    };
+    ws.onmessage = (ev) => {
+      try { renderState(JSON.parse(ev.data)); } catch (_) {}
+    };
+    ws.onclose = () => {
+      document.getElementById('wsBadge').textContent = 'Reconnecting...';
+      setTimeout(connectWs, 2000);
+    };
+  }
+
+  function fmtTime(ms) {
+    if (!ms || ms < 0) return '0:00';
+    const s = Math.floor(ms / 1000);
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return m + ':' + (r < 10 ? '0' : '') + r;
+  }
+
+  function renderState(s) {
+    lastState = s;
+    const badge = document.getElementById('statusBadge');
+    badge.textContent = s.isLive ? 'LIVE · ' + s.status : s.status;
+    badge.className = s.isLive ? 'badge live' : 'badge';
+
+    document.getElementById('npTitle').textContent = s.title || 'Nothing playing';
+    document.getElementById('npSub').textContent = s.subtitle || (s.sourceType || 'Ready');
+    document.getElementById('npErr').textContent = s.error || '';
+
+    const seek = document.getElementById('seekBar');
+    seek.disabled = !!s.isLive || !s.durationMs;
+    seek.max = s.durationMs || 100;
+    seek.value = s.isLive ? 100 : (s.positionMs || 0);
+    document.getElementById('timePos').textContent = fmtTime(s.positionMs);
+    document.getElementById('timeDur').textContent = s.isLive ? 'LIVE' : fmtTime(s.durationMs);
+
+    document.getElementById('volBar').value = s.volumePercent ?? 100;
+    document.getElementById('volVal').textContent = s.volumePercent ?? 100;
+
+    document.getElementById('btnQ1080').className = s.maxHeight === 1080 ? '' : 'ghost';
+    document.getElementById('btnQ720').className = s.maxHeight === 720 ? '' : 'ghost';
+  }
+
+  async function castUrl(url) {
+    if (!url || !url.trim()) return;
+    document.getElementById('castMsg').textContent = 'Sending to projector...';
+    try {
+      const r = await fetch('/api/play', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: url.trim() })
+      });
+      const d = await r.json();
+      renderState(d);
+      document.getElementById('castMsg').textContent = 'Sent!';
+    } catch (e) {
+      document.getElementById('castMsg').textContent = 'Error: ' + e;
+    }
+  }
+
+  function castInput() {
+    castUrl(document.getElementById('playInput').value);
+  }
+
+  function sendCtrl(action, value = null) {
+    const payload = JSON.stringify({ action, value });
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(payload);
+    } else {
+      fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload
+      }).then(r => r.json()).then(renderState);
+    }
+  }
+
+  function seekToVal(val) {
+    sendCtrl('seek', parseInt(val));
+  }
+
+  async function loadFavs() {
+    const r = await fetch('/api/favorites');
+    const list = await r.json();
+    const el = document.getElementById('favList');
+    if (!list.length) {
+      el.innerHTML = '<span class="muted">No saved channels yet.</span>';
+      return;
+    }
+    el.innerHTML = '';
+    for (const ch of list) {
+      const chip = document.createElement('div');
+      chip.className = 'fav-chip';
+      const playBtn = document.createElement('button');
+      playBtn.className = 'play';
+      playBtn.textContent = ch;
+      playBtn.onclick = () => castUrl('twitch:' + ch);
+      const delBtn = document.createElement('button');
+      delBtn.className = 'del';
+      delBtn.textContent = '×';
+      delBtn.onclick = () => removeFav(ch);
+      chip.appendChild(playBtn);
+      chip.appendChild(delBtn);
+      el.appendChild(chip);
+    }
+  }
+
+  async function addFav() {
+    const input = document.getElementById('favInput');
+    const ch = input.value.trim();
+    if (!ch) return;
+    await fetch('/api/favorites', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: ch })
+    });
+    input.value = '';
+    loadFavs();
+  }
+
+  async function removeFav(ch) {
+    await fetch('/api/favorites/' + encodeURIComponent(ch), { method: 'DELETE' });
+    loadFavs();
+  }
+
+  async function loadDiag() {
+    const r = await fetch('/diag');
+    const txt = await r.text();
+    document.getElementById('diagJson').textContent = txt;
+  }
+
+  function copyDiag() {
+    const txt = document.getElementById('diagJson').textContent;
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(txt);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+  }
+
+  async function loadConfig() {
+    const r = await fetch('/api/config');
+    const c = await r.json();
+    document.getElementById('cfgClientId').value = c.twitchClientId;
+    document.getElementById('cfgHash').value = c.twitchSha256Hash;
+  }
+
+  async function saveConfig() {
+    const r = await fetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        maxHeight: lastState.maxHeight || 1080,
+        twitchClientId: document.getElementById('cfgClientId').value,
+        twitchSha256Hash: document.getElementById('cfgHash').value
+      })
+    });
+    document.getElementById('cfgStatus').textContent = r.ok ? 'Saved!' : 'Save failed';
+  }
+
+  async function openSetting(target) {
+    await fetch('/settings/' + target, { method: 'POST' });
+  }
+
+  async function pushUpdate() {
+    const input = document.getElementById('apkFile');
+    const status = document.getElementById('otaStatus');
+    if (!input.files || !input.files.length) {
+      status.textContent = 'Select a .apk file first.';
+      return;
+    }
+    const file = input.files[0];
+    status.textContent = 'Uploading ' + file.name + '...';
+    const r = await fetch('/update', { method: 'POST', body: file });
+    const d = await r.json();
+    status.textContent = r.ok ? 'Uploaded (' + d.bytes + ' bytes) — confirm Install on projector!' : ('Failed: ' + (d.error || r.status));
+  }
+
+  connectWs();
+  loadFavs();
+</script>
+</body>
+</html>
