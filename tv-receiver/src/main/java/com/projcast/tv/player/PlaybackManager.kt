@@ -49,6 +49,7 @@ data class PlaybackState(
     val title: String = "",
     val subtitle: String = "",
     val sourceType: String = "",
+    val currentVideoId: String? = null,
     val isLive: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
@@ -108,13 +109,14 @@ class PlaybackManager(
         view?.player = player
     }
 
-    fun playUrl(rawInput: String) {
+    fun playUrl(rawInput: String, startPositionMs: Long = 0L) {
         val parsed = MediaUrlParser.parse(rawInput)
         if (parsed == null) {
             _state.update {
                 it.copy(
                     status = PlaybackState.STATUS_ERROR,
                     title = rawInput,
+                    currentVideoId = null,
                     error = "Unsupported URL or channel: $rawInput"
                 )
             }
@@ -123,18 +125,20 @@ class PlaybackManager(
 
         lastRawInput = rawInput
         retryCount = 0
-        loadTarget(parsed, rawInput, resumePositionMs = 0L)
+        loadTarget(parsed, rawInput, resumePositionMs = startPositionMs.coerceAtLeast(0L))
     }
 
     private fun loadTarget(parsed: ParsedMediaTarget, rawLabel: String, resumePositionMs: Long) {
         loadJob?.cancel()
         loadJob = scope.launch {
+            val videoId = (parsed as? ParsedMediaTarget.YouTubeVideo)?.videoId
             _state.update {
                 it.copy(
                     status = PlaybackState.STATUS_LOADING,
                     title = rawLabel,
                     subtitle = "Resolving stream...",
                     sourceType = parsed.javaClass.simpleName.uppercase(),
+                    currentVideoId = videoId,
                     error = null
                 )
             }
@@ -426,6 +430,7 @@ class PlaybackManager(
         _state.update {
             PlaybackState(
                 status = PlaybackState.STATUS_IDLE,
+                currentVideoId = null,
                 volumePercent = readSystemVolumePercent(),
                 maxHeight = prefs.maxHeight
             )

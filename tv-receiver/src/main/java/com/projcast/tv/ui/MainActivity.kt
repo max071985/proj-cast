@@ -9,6 +9,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -16,11 +17,13 @@ import com.projcast.tv.databinding.ActivityMainBinding
 import com.projcast.tv.diag.DeviceDiagnostics
 import com.projcast.tv.diag.HardwareProbe
 import com.projcast.tv.diag.OtaUpdater
-import com.projcast.tv.diag.ParityDiagServer
 import com.projcast.tv.diag.SsdpStats
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
+import com.projcast.tv.service.DiscoveryForegroundService
+import com.projcast.tv.service.ProjCastRuntime
+import com.projcast.tv.youtube.LoungeStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -28,9 +31,9 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var runtime: ProjCastRuntime
     private lateinit var prefs: AppPrefs
     private lateinit var playbackManager: PlaybackManager
-    private lateinit var diagServer: ParityDiagServer
 
     private var lastQrUrl: String? = null
     private var osdHideJob: Job? = null
@@ -41,24 +44,15 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        prefs = AppPrefs(this)
-        playbackManager = PlaybackManager(this, prefs)
-        playbackManager.attachPlayerView(binding.playerView)
-
-        diagServer = ParityDiagServer(
-            context = this,
-            playbackManager = playbackManager,
-            onWakePlayerUi = {
-                val wakeIntent = Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                }
-                startActivity(wakeIntent)
-            },
-            onUpdateReceived = {
-                Toast.makeText(this, "Update received — launching installer...", Toast.LENGTH_LONG).show()
-            }
+        runtime = ProjCastRuntime.get(this)
+        runtime.ensureStarted()
+        ContextCompat.startForegroundService(
+            this,
+            Intent(this, DiscoveryForegroundService::class.java)
         )
-        diagServer.start()
+
+        prefs = runtime.prefs
+        playbackManager = runtime.playbackManager
 
         binding.btnQualityToggle.setOnClickListener {
             val next = if (prefs.maxHeight <= 720) 1080 else 720
@@ -82,7 +76,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnRefresh.setOnClickListener {
-            renderDiagnostics(diagServer.ssdpStats.value)
+            renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
         }
 
         binding.btnRefresh.requestFocus()
@@ -90,8 +84,13 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    diagServer.ssdpStats.collect { stats ->
-                        renderDiagnostics(stats)
+                    runtime.ssdpResponder.stats.collect { stats ->
+                        renderDiagnostics(stats, runtime.loungeClient.status.value)
+                    }
+                }
+                launch {
+                    runtime.loungeClient.status.collect { lounge ->
+                        renderDiagnostics(runtime.ssdpResponder.stats.value, lounge)
                     }
                 }
                 launch {
@@ -103,11 +102,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onDestroy() {
+    override fun onStart() {
+        super.onStart()
+        playbackManager.attachPlayerView(binding.playerView)
+    }
+
+    override fun onStop() {
         playbackManager.attachPlayerView(null)
-        diagServer.stop()
-        playbackManager.shutdown()
-        super.onDestroy()
+        super.onStop()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -197,8 +199,8 @@ class MainActivity : AppCompatActivity() {
         binding.btnQualityToggle.text = "Cap: ${prefs.maxHeight}p"
     }
 
-    private fun renderDiagnostics(ssdpStats: SsdpStats) {
-        val diag = HardwareProbe.collect(this, ssdpStats)
+    private fun renderDiagnostics(ssdpStats: SsdpStats, loungeStatus: LoungeStatus) {
+        val diag = HardwareProbe.collect(this, ssdpStats, loungeStatus)
         val ip = diag.network.ipv4Address ?: "<no-lan-ip>"
         val url = "http://$ip:8080"
         binding.tvEndpointUrl.text = "Scan QR or open on Pixel/PC: $url"
@@ -222,6 +224,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             diag.network.interfaceSummary.joinToString("\n") { "  $it" }
         }
+        val lounge = diag.lounge
 
         return buildString {
             appendLine("=== DEVICE & RAM ===")
@@ -234,9 +237,17 @@ class MainActivity : AppCompatActivity() {
             )
             appendLine("OTA OK : ${diag.canInstallUpdates}")
             appendLine()
+            appendLine("=== YOUTUBE CAST (DIAL + LOUNGE) ===")
+            appendLine("Lounge : ${if (lounge?.connected == true) "CONNECTED" else "CONNECTING"} (clients=${lounge?.connectedClients ?: 0})")
+            lounge?.pairingCode?.let { appendLine("TV Code: $it") }
+            lounge?.lastError?.let { appendLine("YT Err : $it") }
+            appendLine()
             appendLine("=== NETWORK & SSDP ===")
             appendLine(ifaceLines)
-            appendLine("SSDP Bound : ${diag.ssdp.socketBound} (pkts=${diag.ssdp.totalPackets}, dial=${diag.ssdp.dialSearchCount})")
+            appendLine(
+                "SSDP Bound : ${diag.ssdp.socketBound} (pkts=${diag.ssdp.totalPackets}, " +
+                    "dial=${diag.ssdp.dialSearchCount}, replies=${diag.ssdp.responsesSent})"
+            )
             diag.ssdp.error?.let { appendLine("SSDP Error : $it") }
             appendLine()
             appendLine("=== CAST PACKAGES ===")

@@ -7,6 +7,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
 import android.provider.Settings
+import com.projcast.tv.youtube.LoungeStatus
 import kotlinx.serialization.Serializable
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -48,6 +49,7 @@ data class SsdpStats(
     val socketBound: Boolean = false,
     val totalPackets: Long = 0,
     val dialSearchCount: Long = 0,
+    val responsesSent: Long = 0,
     val lastSenderIp: String? = null,
     val lastSearchTarget: String? = null,
     val error: String? = null
@@ -66,6 +68,7 @@ data class DeviceDiagnostics(
     val canInstallUpdates: Boolean = false,
     val network: NetworkSnapshot,
     val ssdp: SsdpStats,
+    val lounge: LoungeStatus? = null,
     val packages: List<InstalledPackageStatus>,
     val hardwareVideoDecoders: List<VideoDecoderInfo>
 )
@@ -87,7 +90,11 @@ object HardwareProbe {
         "video/av01"
     )
 
-    fun collect(context: Context, ssdpStats: SsdpStats): DeviceDiagnostics {
+    fun collect(
+        context: Context,
+        ssdpStats: SsdpStats,
+        loungeStatus: LoungeStatus? = null
+    ): DeviceDiagnostics {
         return DeviceDiagnostics(
             manufacturer = Build.MANUFACTURER,
             model = Build.MODEL,
@@ -100,6 +107,7 @@ object HardwareProbe {
             canInstallUpdates = runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false),
             network = collectNetwork(),
             ssdp = ssdpStats,
+            lounge = loungeStatus,
             packages = collectPackages(context.packageManager),
             hardwareVideoDecoders = collectHardwareVideoDecoders()
         )
@@ -188,7 +196,7 @@ object HardwareProbe {
         return !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.")
     }
 
-    private fun collectNetwork(): NetworkSnapshot {
+    fun collectNetwork(): NetworkSnapshot {
         val candidates = mutableListOf<Pair<String, String>>()
         val summaries = mutableListOf<String>()
 

@@ -2,10 +2,12 @@ package com.projcast.tv.diag
 
 import android.content.Context
 import android.content.Intent
-import android.net.wifi.WifiManager
 import android.provider.Settings
+import com.projcast.tv.discovery.SsdpDialResponder
+import com.projcast.tv.discovery.registerDialRoutes
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
+import com.projcast.tv.youtube.LoungeSessionClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
@@ -30,15 +32,9 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -47,10 +43,6 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.net.DatagramPacket
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.MulticastSocket
 
 @Serializable
 data class UpdateResponse(
@@ -91,6 +83,8 @@ data class ConfigPayload(
 class ParityDiagServer(
     private val context: Context,
     private val playbackManager: PlaybackManager,
+    private val ssdpResponder: SsdpDialResponder,
+    private val loungeClient: LoungeSessionClient,
     private val onWakePlayerUi: () -> Unit = {},
     private val onUpdateReceived: (File) -> Unit = {}
 ) {
@@ -100,29 +94,13 @@ class ParityDiagServer(
     private val json = Json { prettyPrint = true; encodeDefaults = true; ignoreUnknownKeys = true }
     private val compactJson = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
-    private val _ssdpStats = MutableStateFlow(SsdpStats())
-    val ssdpStats: StateFlow<SsdpStats> = _ssdpStats.asStateFlow()
-
     private var httpServer: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
-    private var ssdpJob: Job? = null
-    private var multicastSocket: MulticastSocket? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
 
     fun start() {
         startHttpServer()
-        startSsdpListener()
     }
 
     fun stop() {
-        ssdpJob?.cancel()
-        runCatching { multicastSocket?.close() }
-        multicastSocket = null
-        runCatching {
-            if (multicastLock?.isHeld == true) {
-                multicastLock?.release()
-            }
-        }
-        multicastLock = null
         runCatching { httpServer?.stop(250, 500) }
         httpServer = null
         scope.cancel()
@@ -137,14 +115,29 @@ class ParityDiagServer(
             install(WebSockets)
 
             routing {
+                registerDialRoutes(
+                    prefs = playbackManager.prefs,
+                    playbackManager = playbackManager,
+                    loungeClient = loungeClient,
+                    onWakePlayerUi = onWakePlayerUi
+                )
+
                 get("/") {
                     val html = appContext.assets.open("web/index.html").bufferedReader().use { it.readText() }
                     call.respondText(html, ContentType.Text.Html)
                 }
 
                 get("/diag") {
-                    val diag = HardwareProbe.collect(appContext, _ssdpStats.value)
+                    val diag = HardwareProbe.collect(
+                        appContext,
+                        ssdpResponder.stats.value,
+                        loungeClient.status.value
+                    )
                     call.respond(HttpStatusCode.OK, diag)
+                }
+
+                get("/api/lounge") {
+                    call.respond(HttpStatusCode.OK, loungeClient.status.value)
                 }
 
                 get("/api/state") {
@@ -310,57 +303,6 @@ class ParityDiagServer(
             true
         } catch (_: Throwable) {
             false
-        }
-    }
-
-    private fun startSsdpListener() {
-        if (ssdpJob?.isActive == true) return
-        ssdpJob = scope.launch {
-            val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val lock = wifiManager?.createMulticastLock("projcast-ssdp")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-            multicastLock = lock
-            _ssdpStats.update { it.copy(multicastLockHeld = lock?.isHeld == true) }
-
-            try {
-                val group = InetAddress.getByName("239.255.255.250")
-                val socket = MulticastSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(1900))
-                    @Suppress("DEPRECATION")
-                    joinGroup(group)
-                }
-                multicastSocket = socket
-                _ssdpStats.update { it.copy(socketBound = true, error = null) }
-
-                val buf = ByteArray(4096)
-                while (isActive) {
-                    val packet = DatagramPacket(buf, buf.size)
-                    socket.receive(packet)
-                    val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
-                    val st = HardwareProbe.parseSsdpSearchTarget(text)
-                    val isDial = st?.contains("dial", ignoreCase = true) == true
-                    _ssdpStats.update { current ->
-                        current.copy(
-                            totalPackets = current.totalPackets + 1,
-                            dialSearchCount = current.dialSearchCount + if (isDial) 1 else 0,
-                            lastSenderIp = packet.address?.hostAddress,
-                            lastSearchTarget = st ?: current.lastSearchTarget
-                        )
-                    }
-                }
-            } catch (t: Throwable) {
-                if (isActive) {
-                    _ssdpStats.update {
-                        it.copy(
-                            socketBound = false,
-                            error = "${t.javaClass.simpleName}: ${t.message}"
-                        )
-                    }
-                }
-            }
         }
     }
 }

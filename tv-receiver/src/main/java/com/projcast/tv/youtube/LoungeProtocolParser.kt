@@ -1,0 +1,90 @@
+package com.projcast.tv.youtube
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.longOrNull
+
+object LoungeProtocolParser {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    fun parseChunk(jsonText: String): List<LoungeEvent> {
+        val trimmed = jsonText.trim()
+        if (!trimmed.startsWith("[")) return emptyList()
+
+        val root = runCatching { json.parseToJsonElement(trimmed) }.getOrNull() as? JsonArray
+            ?: return emptyList()
+
+        val events = mutableListOf<LoungeEvent>()
+        for (item in root) {
+            val entry = item as? JsonArray ?: continue
+            if (entry.size < 2) continue
+            val aid = (entry[0] as? JsonPrimitive)?.longOrNull ?: continue
+            val body = entry[1] as? JsonArray ?: continue
+            if (body.isEmpty()) continue
+            val type = (body[0] as? JsonPrimitive)?.contentOrNull ?: continue
+            val payload: JsonElement? = if (body.size >= 2) body[1] else null
+            events += LoungeEvent(aid = aid, type = type, payload = payload)
+        }
+        return events
+    }
+
+    fun parseLengthPrefixedStream(raw: String): List<LoungeEvent> {
+        val events = mutableListOf<LoungeEvent>()
+        val buffer = StringBuilder()
+
+        for (line in raw.lineSequence()) {
+            val trimmed = line.trim()
+            if (buffer.isEmpty()) {
+                if (trimmed.isEmpty() || trimmed.all { it.isDigit() }) {
+                    continue
+                }
+            }
+            buffer.append(line).append('\n')
+            val candidate = buffer.toString().trim()
+            if (candidate.startsWith("[") && candidate.endsWith("]")) {
+                val parsed = runCatching { json.parseToJsonElement(candidate).jsonArray }.getOrNull()
+                if (parsed != null) {
+                    events += parseChunk(candidate)
+                    buffer.clear()
+                }
+            }
+        }
+        return events
+    }
+
+    fun extractSessionHandshake(events: List<LoungeEvent>): Pair<String?, String?> {
+        var sid: String? = null
+        var gsessionid: String? = null
+        for (ev in events) {
+            when (ev.type) {
+                "c" -> sid = (ev.payload as? JsonPrimitive)?.contentOrNull ?: sid
+                "S" -> gsessionid = (ev.payload as? JsonPrimitive)?.contentOrNull ?: gsessionid
+            }
+        }
+        return sid to gsessionid
+    }
+
+    fun countRemoteClients(payload: JsonElement?): Int {
+        val obj = payload as? JsonObject ?: return 0
+        val devicesStr = (obj["devices"] as? JsonPrimitive)?.contentOrNull ?: return 0
+        val arr = runCatching { json.parseToJsonElement(devicesStr) }.getOrNull() as? JsonArray
+            ?: return 0
+        return arr.count { elem ->
+            val dev = elem as? JsonObject ?: return@count false
+            val type = (dev["type"] as? JsonPrimitive)?.contentOrNull
+            type.equals("REMOTE_CONTROL", ignoreCase = true)
+        }
+    }
+
+    fun formatPairingCode(raw: String): String {
+        val digits = raw.filter { it.isDigit() }
+        if (digits.length != 12) return raw.trim()
+        return digits.chunked(3).joinToString("-")
+    }
+}
