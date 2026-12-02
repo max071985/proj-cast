@@ -9,3 +9,12 @@ build/
 *.ap_
 *.aab
 .DS_Store
+.kotlin/
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+.env
+.env.*
+*.local.ps1
+*.local.psd1

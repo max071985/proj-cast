@@ -7,7 +7,7 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.os.Build
 import android.provider.Settings
-import com.projcast.tv.youtube.LoungeStatus
+import com.projcast.tv.youtube.PublicLoungeStatus
 import kotlinx.serialization.Serializable
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -69,7 +69,7 @@ data class DeviceDiagnostics(
     val canInstallUpdates: Boolean = false,
     val network: NetworkSnapshot,
     val ssdp: SsdpStats,
-    val lounge: LoungeStatus? = null,
+    val lounge: PublicLoungeStatus? = null,
     val packages: List<InstalledPackageStatus>,
     val hardwareVideoDecoders: List<VideoDecoderInfo>
 )
@@ -94,7 +94,7 @@ object HardwareProbe {
     fun collect(
         context: Context,
         ssdpStats: SsdpStats,
-        loungeStatus: LoungeStatus? = null
+        loungeStatus: PublicLoungeStatus? = null
     ): DeviceDiagnostics {
         return DeviceDiagnostics(
             manufacturer = Build.MANUFACTURER,

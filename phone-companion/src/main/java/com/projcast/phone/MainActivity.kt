@@ -57,6 +57,6 @@ class MainActivity : ComponentActivity() {
         if (intent?.action != Intent.ACTION_SEND) return
         val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
         val target = ShareTextExtractor.extractCastTarget(sharedText) ?: return
-        client.queueOrPlay(target)
+        client.stageSharedTarget(target)
     }
 }

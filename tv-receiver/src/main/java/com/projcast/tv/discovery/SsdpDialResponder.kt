@@ -18,10 +18,11 @@ import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
+import java.util.concurrent.ConcurrentHashMap
 
 class SsdpDialResponder(
     context: Context,
-    private val deviceUuid: String,
+    private val deviceUuidProvider: () -> String,
     private val httpPort: Int = 8080,
     private val ipv4Provider: () -> String? = { HardwareProbe.collectNetwork().ipv4Address }
 ) {
@@ -34,6 +35,9 @@ class SsdpDialResponder(
     private var job: Job? = null
     private var multicastSocket: MulticastSocket? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+
+    private val globalReplyTimestamps = ArrayDeque<Long>()
+    private val perIpReplyTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
 
     fun start() {
         if (job?.isActive == true) return
@@ -61,16 +65,21 @@ class SsdpDialResponder(
                 while (isActive) {
                     val packet = DatagramPacket(buf, buf.size)
                     socket.receive(packet)
+                    val addr = packet.address
+                    val senderIp = addr?.hostAddress ?: "unknown"
                     val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
                     val st = HardwareProbe.parseSsdpSearchTarget(text)
                     val isDial = st?.contains("dial", ignoreCase = true) == true
                     var sentReply = false
 
-                    if (DialXmlBuilder.shouldRespondToSearchTarget(st)) {
+                    if (DialXmlBuilder.shouldRespondToSearchTarget(st) &&
+                        isValidSsdpSender(addr, packet.port) &&
+                        allowRateLimitedReply(senderIp)
+                    ) {
                         val localIp = ipv4Provider()
-                        val addr = packet.address
-                        if (!localIp.isNullOrBlank() && addr != null && packet.port > 0) {
-                            val payload = DialXmlBuilder.buildSsdpResponse(localIp, httpPort, deviceUuid)
+                        if (!localIp.isNullOrBlank() && addr != null) {
+                            val payload = DialXmlBuilder
+                                .buildSsdpResponse(localIp, httpPort, deviceUuidProvider())
                                 .toByteArray(Charsets.UTF_8)
                             runCatching {
                                 socket.send(DatagramPacket(payload, payload.size, addr, packet.port))
@@ -84,7 +93,7 @@ class SsdpDialResponder(
                             totalPackets = current.totalPackets + 1,
                             dialSearchCount = current.dialSearchCount + if (isDial) 1 else 0,
                             responsesSent = current.responsesSent + if (sentReply) 1 else 0,
-                            lastSenderIp = packet.address?.hostAddress,
+                            lastSenderIp = addr?.hostAddress,
                             lastSearchTarget = st ?: current.lastSearchTarget
                         )
                     }
@@ -100,6 +109,25 @@ class SsdpDialResponder(
                 }
             }
         }
+    }
+
+    @Synchronized
+    private fun allowRateLimitedReply(senderIp: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val windowMs = 2_000L
+        while (globalReplyTimestamps.isNotEmpty() && nowMs - globalReplyTimestamps.first() >= windowMs) {
+            globalReplyTimestamps.removeFirst()
+        }
+        if (globalReplyTimestamps.size >= 10) return false
+
+        val ipQueue = perIpReplyTimestamps.getOrPut(senderIp) { ArrayDeque() }
+        while (ipQueue.isNotEmpty() && nowMs - ipQueue.first() >= windowMs) {
+            ipQueue.removeFirst()
+        }
+        if (ipQueue.size >= 2) return false
+
+        globalReplyTimestamps.addLast(nowMs)
+        ipQueue.addLast(nowMs)
+        return true
     }
 
     fun rebind() {
@@ -120,5 +148,13 @@ class SsdpDialResponder(
         }
         multicastLock = null
         _stats.update { it.copy(socketBound = false, multicastLockHeld = false) }
+    }
+
+    companion object {
+        fun isValidSsdpSender(address: InetAddress?, port: Int): Boolean {
+            if (address == null) return false
+            if (port < 1024 || port == 1900) return false
+            return address.isSiteLocalAddress || address.isLinkLocalAddress || address.isLoopbackAddress
+        }
     }
 }

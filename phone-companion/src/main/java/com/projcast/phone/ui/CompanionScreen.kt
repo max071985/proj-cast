@@ -95,6 +95,8 @@ import com.projcast.phone.data.ProjectorClient
 fun CompanionScreen(client: ProjectorClient) {
     val projectorIp by client.projectorIp.collectAsState()
     val connStatus by client.connectionStatus.collectAsState()
+    val pairingRequired by client.pairingRequired.collectAsState()
+    val pendingShareTarget by client.pendingShareTarget.collectAsState()
     val state by client.playbackState.collectAsState()
     val favorites by client.favorites.collectAsState()
     val config by client.config.collectAsState()
@@ -161,6 +163,13 @@ fun CompanionScreen(client: ProjectorClient) {
                 onControl = { action, value -> client.sendControl(action, value) }
             )
 
+            if (pairingRequired && !projectorIp.isNullOrBlank()) {
+                PairingPinCard(
+                    projectorIp = projectorIp.orEmpty(),
+                    onPair = { pin -> client.pairWithPin(pin) }
+                )
+            }
+
             CastStreamCard(
                 input = streamInput,
                 onInputChange = { streamInput = it },
@@ -193,9 +202,34 @@ fun CompanionScreen(client: ProjectorClient) {
         )
     }
 
+    if (pendingShareTarget != null) {
+        AlertDialog(
+            onDismissRequest = { client.dismissSharedTarget() },
+            title = { Text("Cast to Projector?") },
+            text = {
+                Text(
+                    "Send to ${projectorIp ?: "projector"}:\n${pendingShareTarget.orEmpty()}",
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            confirmButton = {
+                Button(onClick = { client.confirmSharedTarget() }) {
+                    Text("Cast")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { client.dismissSharedTarget() }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     if (showSettingsSheet) {
         SettingsBottomSheet(
             currentIp = projectorIp.orEmpty(),
+            pairingRequired = pairingRequired,
             config = config,
             onDismiss = { showSettingsSheet = false },
             onScanLan = {
@@ -204,6 +238,12 @@ fun CompanionScreen(client: ProjectorClient) {
             },
             onConnectManualIp = { ip ->
                 client.setManualIp(ip)
+            },
+            onPairWithPin = { pin ->
+                client.pairWithPin(pin)
+            },
+            onUnpair = {
+                client.unpair()
             },
             onSaveConfig = { updated ->
                 client.saveConfig(updated)
@@ -727,17 +767,66 @@ private fun AddFavoriteDialog(
     )
 }
 
+@Composable
+private fun PairingPinCard(
+    projectorIp: String,
+    onPair: (String) -> Unit
+) {
+    var pinText by remember { mutableStateOf("") }
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Pair with Projector ($projectorIp)",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "Enter the 6-digit PIN shown on the projector standby screen.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            OutlinedTextField(
+                value = pinText,
+                onValueChange = { if (it.length <= 6) pinText = it.filter { ch -> ch.isDigit() } },
+                singleLine = true,
+                placeholder = { Text("6-digit PIN") },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Button(
+                onClick = { onPair(pinText) },
+                enabled = pinText.length == 6,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Pair Projector")
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsBottomSheet(
     currentIp: String,
+    pairingRequired: Boolean,
     config: ConfigPayload?,
     onDismiss: () -> Unit,
     onScanLan: () -> Unit,
     onConnectManualIp: (String) -> Unit,
+    onPairWithPin: (String) -> Unit,
+    onUnpair: () -> Unit,
     onSaveConfig: (ConfigPayload) -> Unit
 ) {
     var ipText by remember(currentIp) { mutableStateOf(currentIp) }
+    var pinText by remember { mutableStateOf("") }
     var maxHeight by remember(config) { mutableStateOf(config?.maxHeight ?: 1080) }
     var clientId by remember(config) { mutableStateOf(config?.twitchClientId.orEmpty()) }
     var sha256 by remember(config) { mutableStateOf(config?.twitchSha256Hash.orEmpty()) }
@@ -782,6 +871,35 @@ private fun SettingsBottomSheet(
                     modifier = Modifier.weight(1f)
                 ) {
                     Text("Connect IP")
+                }
+            }
+
+            if (pairingRequired) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = pinText,
+                        onValueChange = { if (it.length <= 6) pinText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("6-digit Pairing PIN") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        onClick = { onPairWithPin(pinText) },
+                        enabled = pinText.length == 6
+                    ) {
+                        Text("Pair")
+                    }
+                }
+            } else {
+                OutlinedButton(
+                    onClick = onUnpair,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Unpair Projector")
                 }
             }
 

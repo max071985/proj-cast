@@ -18,7 +18,7 @@ class ProjCastRuntime private constructor(context: Context) {
     val playbackManager = PlaybackManager(appContext, prefs)
     val ssdpResponder = SsdpDialResponder(
         context = appContext,
-        deviceUuid = prefs.deviceUuid,
+        deviceUuidProvider = { prefs.deviceUuid },
         httpPort = 8080
     )
     val loungeClient = LoungeSessionClient(
@@ -58,6 +58,13 @@ class ProjCastRuntime private constructor(context: Context) {
         ssdpResponder.start()
         loungeClient.start()
         diagServer.start()
+    }
+
+    fun resetPairing() {
+        prefs.resetPairingIdentity()
+        diagServer.rotatePairingPin()
+        loungeClient.resetAndReconnect()
+        ssdpResponder.rebind()
     }
 
     fun wakePlayerUi() {

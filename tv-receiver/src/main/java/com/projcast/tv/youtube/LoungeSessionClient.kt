@@ -1,5 +1,6 @@
 package com.projcast.tv.youtube
 
+import com.projcast.tv.discovery.DialXmlBuilder
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
@@ -118,9 +119,21 @@ class LoungeSessionClient(
         _status.update { it.copy(connected = false) }
     }
 
+    fun resetAndReconnect() {
+        stop()
+        activeToken = null
+        cookieStore.clear()
+        queueVideoIds.clear()
+        queueIndex = 0
+        activeListId = null
+        _status.value = LoungeStatus(screenId = prefs.loungeScreenId)
+        start()
+    }
+
     fun recordDialPost(rawBody: String) {
-        val summary = rawBody.trim().take(200).ifBlank { "<empty>" }
-        _status.update { it.copy(lastDialPost = summary) }
+        val params = DialXmlBuilder.parseFormBody(rawBody)
+        val keys = if (params.isEmpty()) "none" else params.keys.sorted().joinToString(",")
+        _status.update { it.copy(lastDialPost = "keys=$keys, bytes=${rawBody.length}") }
     }
 
     suspend fun registerPairingCode(code: String): Boolean = withContext(Dispatchers.IO) {
@@ -373,6 +386,9 @@ class LoungeSessionClient(
                     if (buffer.isEmpty() && (trimmed.isEmpty() || trimmed.all { it.isDigit() })) {
                         continue
                     }
+                    if (buffer.length + line.length + 1 > LoungeProtocolParser.MAX_LONG_POLL_BUFFER_CHARS) {
+                        buffer.clear()
+                    }
                     buffer.append(line).append('\n')
                     val candidate = buffer.toString().trim()
                     if (candidate.startsWith("[") && candidate.endsWith("]")) {
@@ -415,7 +431,7 @@ class LoungeSessionClient(
             }
             "clearPlaylist" -> stopYouTubeCastPlayback()
             "setPlaylist" -> if (obj != null) {
-                val videoId = str(obj, "videoId")
+                val videoId = str(obj, "videoId")?.trim()?.takeIf { LoungeProtocolParser.isValidVideoId(it) }
                 val videoIdsRaw = str(obj, "videoIds")
                 val idx = str(obj, "currentIndex")?.toIntOrNull() ?: 0
                 val listId = str(obj, "listId")
@@ -423,16 +439,16 @@ class LoungeSessionClient(
                 val startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
 
                 if (!videoIdsRaw.isNullOrBlank()) {
-                    queueVideoIds = videoIdsRaw.split(',').map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
+                    queueVideoIds = LoungeProtocolParser.sanitizeVideoIdList(videoIdsRaw).toMutableList()
                     queueIndex = idx.coerceIn(0, (queueVideoIds.size - 1).coerceAtLeast(0))
-                } else if (!videoId.isNullOrBlank()) {
+                } else if (videoId != null) {
                     queueVideoIds = mutableListOf(videoId)
                     queueIndex = 0
                 }
                 activeListId = listId
 
                 val targetId = videoId ?: queueVideoIds.getOrNull(queueIndex)
-                if (!targetId.isNullOrBlank()) {
+                if (targetId != null && LoungeProtocolParser.isValidVideoId(targetId)) {
                     withContext(Dispatchers.Main) {
                         onWakePlayerUi()
                         playbackManager.playUrl(
@@ -467,20 +483,28 @@ class LoungeSessionClient(
             "next" -> playQueueOffset(+1)
             "previous" -> playQueueOffset(-1)
             "addVideo" -> if (obj != null) {
-                str(obj, "videoId")?.let { if (it !in queueVideoIds) queueVideoIds.add(it) }
+                val vid = str(obj, "videoId")?.trim()
+                if (vid != null && LoungeProtocolParser.isValidVideoId(vid) &&
+                    vid !in queueVideoIds && queueVideoIds.size < LoungeProtocolParser.MAX_QUEUE_SIZE
+                ) {
+                    queueVideoIds.add(vid)
+                }
             }
             "insertVideo" -> if (obj != null) {
-                val vid = str(obj, "videoId") ?: return
+                val vid = str(obj, "videoId")?.trim() ?: return
+                if (!LoungeProtocolParser.isValidVideoId(vid) || queueVideoIds.size >= LoungeProtocolParser.MAX_QUEUE_SIZE) {
+                    return
+                }
                 val insertIdx = (queueIndex + 1).coerceAtMost(queueVideoIds.size)
                 queueVideoIds.add(insertIdx, vid)
             }
             "removeVideo" -> if (obj != null) {
-                str(obj, "videoId")?.let { queueVideoIds.remove(it) }
+                str(obj, "videoId")?.trim()?.let { queueVideoIds.remove(it) }
             }
             "updatePlaylist" -> if (obj != null) {
                 val videoIdsRaw = str(obj, "videoIds")
                 if (!videoIdsRaw.isNullOrBlank()) {
-                    queueVideoIds = videoIdsRaw.split(',').map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
+                    queueVideoIds = LoungeProtocolParser.sanitizeVideoIdList(videoIdsRaw).toMutableList()
                     queueIndex = queueIndex.coerceIn(0, (queueVideoIds.size - 1).coerceAtLeast(0))
                 }
             }
@@ -506,6 +530,7 @@ class LoungeSessionClient(
         if (nextIdx == queueIndex && delta != 0) return
         queueIndex = nextIdx
         val targetId = queueVideoIds.getOrNull(queueIndex) ?: return
+        if (!LoungeProtocolParser.isValidVideoId(targetId)) return
         withContext(Dispatchers.Main) {
             onWakePlayerUi()
             playbackManager.playUrl("https://www.youtube.com/watch?v=$targetId")

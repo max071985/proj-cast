@@ -1,7 +1,21 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.serialization)
+}
+
+val keystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(propKey: String, envKey: String): String? {
+    return keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(envKey)?.takeIf { it.isNotBlank() }
 }
 
 android {
@@ -16,9 +30,24 @@ android {
         versionName = "0.4.0-hardened"
     }
 
+    signingConfigs {
+        val storePath = signingProp("storeFile", "PROJCAST_KEYSTORE_PATH")
+        val storePasswordVal = signingProp("storePassword", "PROJCAST_KEYSTORE_PASSWORD")
+        val keyAliasVal = signingProp("keyAlias", "PROJCAST_KEY_ALIAS")
+        val keyPasswordVal = signingProp("keyPassword", "PROJCAST_KEY_PASSWORD")
+        if (storePath != null && storePasswordVal != null && keyAliasVal != null && keyPasswordVal != null) {
+            create("release") {
+                storeFile = rootProject.file(storePath)
+                storePassword = storePasswordVal
+                keyAlias = keyAliasVal
+                keyPassword = keyPasswordVal
+            }
+        }
+    }
+
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

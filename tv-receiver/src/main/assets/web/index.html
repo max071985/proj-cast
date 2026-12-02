@@ -95,17 +95,27 @@
     <span id="wsBadge" class="badge">Connecting...</span>
   </h1>
 
+  <div id="pairCard" class="card hidden">
+    <h2>Pair with Projector</h2>
+    <div class="muted" style="margin-bottom:8px;">Enter the 6-digit PIN shown on the projector screen, or scan the QR code.</div>
+    <div class="row">
+      <input id="pinInput" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit PIN" />
+      <button id="btnPair" class="green">Pair</button>
+    </div>
+    <div id="pairMsg" class="err"></div>
+  </div>
+
   <div class="tabs">
-    <button id="tabCastBtn" onclick="showTab('cast')">Cast &amp; Remote</button>
-    <button id="tabSysBtn" class="ghost" onclick="showTab('sys')">System &amp; OTA</button>
+    <button id="tabCastBtn">Cast &amp; Remote</button>
+    <button id="tabSysBtn" class="ghost">System &amp; OTA</button>
   </div>
 
   <div id="tabCast">
     <div class="card">
       <h2>Cast Twitch / YouTube / Stream URL</h2>
       <div class="row">
-        <input id="playInput" type="text" placeholder="Twitch channel, twitch.tv/..., or youtube.com/..." onkeydown="if(event.key==='Enter')castInput()" />
-        <button class="green" onclick="castInput()">Cast Now</button>
+        <input id="playInput" type="text" placeholder="Twitch channel, twitch.tv/..., or youtube.com/..." />
+        <button id="btnCastNow" class="green">Cast Now</button>
       </div>
       <div id="castMsg" class="muted" style="margin-top:6px;"></div>
     </div>
@@ -113,8 +123,8 @@
     <div class="card">
       <h2>Favorite Twitch Channels</h2>
       <div class="row" style="margin-bottom:10px;">
-        <input id="favInput" type="text" placeholder="Add Twitch username (e.g. shroud)" onkeydown="if(event.key==='Enter')addFav()" />
-        <button class="purple" onclick="addFav()">Save</button>
+        <input id="favInput" type="text" placeholder="Add Twitch username (e.g. shroud)" />
+        <button id="btnAddFav" class="purple">Save</button>
       </div>
       <div id="favList" class="row"></div>
     </div>
@@ -130,24 +140,24 @@
 
       <div class="slider-row">
         <span id="timePos">0:00</span>
-        <input id="seekBar" type="range" min="0" max="100" value="0" onchange="seekToVal(this.value)" />
+        <input id="seekBar" type="range" min="0" max="100" value="0" />
         <span id="timeDur">0:00</span>
       </div>
 
       <div class="row" style="margin-top:12px;">
-        <button class="ghost" onclick="sendCtrl('seek_by', -10000)">-10s</button>
-        <button id="btnPlayPause" onclick="sendCtrl('toggle')">Play / Pause</button>
-        <button class="ghost" onclick="sendCtrl('seek_by', 10000)">+10s</button>
-        <button id="btnGoLive" class="red hidden" onclick="sendCtrl('live')">LIVE</button>
-        <button class="ghost" onclick="sendCtrl('refresh')">Refresh Stream</button>
-        <button class="red" onclick="sendCtrl('stop')">Stop</button>
+        <button id="btnSeekBack" class="ghost">-10s</button>
+        <button id="btnPlayPause">Play / Pause</button>
+        <button id="btnSeekFwd" class="ghost">+10s</button>
+        <button id="btnGoLive" class="red hidden">LIVE</button>
+        <button id="btnRefreshStream" class="ghost">Refresh Stream</button>
+        <button id="btnStop" class="red">Stop</button>
       </div>
 
       <div class="slider-row">
         <span>Vol <b id="volVal">100</b>%</span>
-        <input id="volBar" type="range" min="0" max="100" value="100" oninput="document.getElementById('volVal').textContent=this.value" onchange="sendCtrl('volume', parseInt(this.value))" />
-        <button id="btnQ1080" class="ghost" onclick="sendCtrl('quality', 1080)">1080p</button>
-        <button id="btnQ720" class="ghost" onclick="sendCtrl('quality', 720)">720p</button>
+        <input id="volBar" type="range" min="0" max="100" value="100" />
+        <button id="btnQ1080" class="ghost">1080p</button>
+        <button id="btnQ720" class="ghost">720p</button>
       </div>
     </div>
   </div>
@@ -155,9 +165,10 @@
   <div id="tabSys" class="hidden">
     <div class="card">
       <h2>Push APK Update (OTA)</h2>
+      <div class="muted" style="margin-bottom:8px;">Press "Allow Updates" on the projector remote to open a 5-minute install window.</div>
       <div class="row">
         <input type="file" id="apkFile" accept=".apk" />
-        <button class="green" onclick="pushUpdate()">Upload &amp; Install</button>
+        <button id="btnPushUpdate" class="green">Upload &amp; Install</button>
       </div>
       <div id="otaStatus" class="muted" style="margin-top:8px;"></div>
     </div>
@@ -170,226 +181,22 @@
       </div>
       <div class="row" style="margin-bottom:8px;">
         <input id="cfgHash" type="text" placeholder="PlaybackAccessToken SHA256" />
-        <button onclick="saveConfig()">Save Config</button>
+        <button id="btnSaveConfig">Save Config</button>
       </div>
       <div id="cfgStatus" class="muted"></div>
     </div>
 
     <div class="card">
-      <h2>Projector Diagnostics &amp; Settings</h2>
+      <h2>Projector Diagnostics</h2>
       <div class="row" style="margin-bottom:10px;">
-        <button class="ghost" onclick="loadDiag()">Refresh /diag</button>
-        <button class="ghost" onclick="copyDiag()">Copy JSON</button>
-        <button class="ghost" onclick="openSetting('install-perms')">Install Perms</button>
-        <button class="ghost" onclick="openSetting('dev')">Dev Options</button>
+        <button id="btnLoadDiag" class="ghost">Refresh /diag</button>
+        <button id="btnCopyDiag" class="ghost">Copy JSON</button>
       </div>
       <pre id="diagJson">Tap "Refresh /diag" to load...</pre>
     </div>
   </div>
 </div>
 
-<script>
-  let ws;
-  let lastState = {};
-
-  function showTab(name) {
-    document.getElementById('tabCast').classList.toggle('hidden', name !== 'cast');
-    document.getElementById('tabSys').classList.toggle('hidden', name !== 'sys');
-    document.getElementById('tabCastBtn').className = name === 'cast' ? '' : 'ghost';
-    document.getElementById('tabSysBtn').className = name === 'sys' ? '' : 'ghost';
-    if (name === 'sys') { loadDiag(); loadConfig(); }
-  }
-
-  function connectWs() {
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(proto + '//' + location.host + '/ws/control');
-    ws.onopen = () => {
-      document.getElementById('wsBadge').textContent = 'Connected';
-    };
-    ws.onmessage = (ev) => {
-      try { renderState(JSON.parse(ev.data)); } catch (_) {}
-    };
-    ws.onclose = () => {
-      document.getElementById('wsBadge').textContent = 'Reconnecting...';
-      setTimeout(connectWs, 2000);
-    };
-  }
-
-  function fmtTime(ms) {
-    if (!ms || ms < 0) return '0:00';
-    const s = Math.floor(ms / 1000);
-    const m = Math.floor(s / 60);
-    const r = s % 60;
-    return m + ':' + (r < 10 ? '0' : '') + r;
-  }
-
-  function renderState(s) {
-    lastState = s;
-    const badge = document.getElementById('statusBadge');
-    badge.textContent = s.isLive ? 'LIVE · ' + s.status : s.status;
-    badge.className = s.isLive ? 'badge live' : 'badge';
-
-    document.getElementById('npTitle').textContent = s.title || 'Nothing playing';
-    document.getElementById('npSub').textContent = s.subtitle || (s.sourceType || 'Ready');
-    document.getElementById('npErr').textContent = s.error || '';
-
-    const seek = document.getElementById('seekBar');
-    seek.disabled = !!s.isLive || !s.durationMs;
-    seek.max = s.durationMs || 100;
-    seek.value = s.isLive ? 100 : (s.positionMs || 0);
-    document.getElementById('timePos').textContent = fmtTime(s.positionMs);
-    document.getElementById('timeDur').textContent = s.isLive ? 'LIVE' : fmtTime(s.durationMs);
-
-    document.getElementById('volBar').value = s.volumePercent ?? 100;
-    document.getElementById('volVal').textContent = s.volumePercent ?? 100;
-
-    document.getElementById('btnQ1080').className = s.maxHeight === 1080 ? '' : 'ghost';
-    document.getElementById('btnQ720').className = s.maxHeight === 720 ? '' : 'ghost';
-    document.getElementById('btnGoLive').classList.toggle('hidden', !s.isLive);
-  }
-
-  async function castUrl(url) {
-    if (!url || !url.trim()) return;
-    document.getElementById('castMsg').textContent = 'Sending to projector...';
-    try {
-      const r = await fetch('/api/play', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: url.trim() })
-      });
-      const d = await r.json();
-      renderState(d);
-      document.getElementById('castMsg').textContent = 'Sent!';
-    } catch (e) {
-      document.getElementById('castMsg').textContent = 'Error: ' + e;
-    }
-  }
-
-  function castInput() {
-    castUrl(document.getElementById('playInput').value);
-  }
-
-  function sendCtrl(action, value = null) {
-    const payload = JSON.stringify({ action, value });
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(payload);
-    } else {
-      fetch('/api/control', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload
-      }).then(r => r.json()).then(renderState);
-    }
-  }
-
-  function seekToVal(val) {
-    sendCtrl('seek', parseInt(val));
-  }
-
-  async function loadFavs() {
-    const r = await fetch('/api/favorites');
-    const list = await r.json();
-    const el = document.getElementById('favList');
-    if (!list.length) {
-      el.innerHTML = '<span class="muted">No saved channels yet.</span>';
-      return;
-    }
-    el.innerHTML = '';
-    for (const ch of list) {
-      const chip = document.createElement('div');
-      chip.className = 'fav-chip';
-      const playBtn = document.createElement('button');
-      playBtn.className = 'play';
-      playBtn.textContent = ch;
-      playBtn.onclick = () => castUrl('twitch:' + ch);
-      const delBtn = document.createElement('button');
-      delBtn.className = 'del';
-      delBtn.textContent = '×';
-      delBtn.onclick = () => removeFav(ch);
-      chip.appendChild(playBtn);
-      chip.appendChild(delBtn);
-      el.appendChild(chip);
-    }
-  }
-
-  async function addFav() {
-    const input = document.getElementById('favInput');
-    const ch = input.value.trim();
-    if (!ch) return;
-    await fetch('/api/favorites', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: ch })
-    });
-    input.value = '';
-    loadFavs();
-  }
-
-  async function removeFav(ch) {
-    await fetch('/api/favorites/' + encodeURIComponent(ch), { method: 'DELETE' });
-    loadFavs();
-  }
-
-  async function loadDiag() {
-    const r = await fetch('/diag');
-    const txt = await r.text();
-    document.getElementById('diagJson').textContent = txt;
-  }
-
-  function copyDiag() {
-    const txt = document.getElementById('diagJson').textContent;
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(txt);
-    } else {
-      const ta = document.createElement('textarea');
-      ta.value = txt;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-    }
-  }
-
-  async function loadConfig() {
-    const r = await fetch('/api/config');
-    const c = await r.json();
-    document.getElementById('cfgClientId').value = c.twitchClientId;
-    document.getElementById('cfgHash').value = c.twitchSha256Hash;
-  }
-
-  async function saveConfig() {
-    const r = await fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        maxHeight: lastState.maxHeight || 1080,
-        twitchClientId: document.getElementById('cfgClientId').value,
-        twitchSha256Hash: document.getElementById('cfgHash').value
-      })
-    });
-    document.getElementById('cfgStatus').textContent = r.ok ? 'Saved!' : 'Save failed';
-  }
-
-  async function openSetting(target) {
-    await fetch('/settings/' + target, { method: 'POST' });
-  }
-
-  async function pushUpdate() {
-    const input = document.getElementById('apkFile');
-    const status = document.getElementById('otaStatus');
-    if (!input.files || !input.files.length) {
-      status.textContent = 'Select a .apk file first.';
-      return;
-    }
-    const file = input.files[0];
-    status.textContent = 'Uploading ' + file.name + '...';
-    const r = await fetch('/update', { method: 'POST', body: file });
-    const d = await r.json();
-    status.textContent = r.ok ? 'Uploaded (' + d.bytes + ' bytes) — confirm Install on projector!' : ('Failed: ' + (d.error || r.status));
-  }
-
-  connectWs();
-  loadFavs();
-</script>
+<script src="/app.js"></script>
 </body>
 </html>

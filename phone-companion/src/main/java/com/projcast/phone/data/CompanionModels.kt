@@ -49,6 +49,25 @@ data class ConfigPayload(
     val twitchSha256Hash: String
 )
 
+@Serializable
+data class HealthResponse(
+    val service: String = "",
+    val deviceUuid: String = "",
+    val pairingRequired: Boolean = true,
+    val otaArmed: Boolean = false
+)
+
+@Serializable
+data class PairRequest(
+    val pin: String
+)
+
+@Serializable
+data class PairResponse(
+    val token: String,
+    val deviceUuid: String
+)
+
 enum class ConnectionStatus {
     SEARCHING,
     CONNECTED,

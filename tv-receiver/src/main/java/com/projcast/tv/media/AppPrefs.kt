@@ -1,6 +1,7 @@
 package com.projcast.tv.media
 
 import android.content.Context
+import com.projcast.tv.diag.ServerSecurity
 import java.util.UUID
 
 class AppPrefs(context: Context) {
@@ -18,6 +19,32 @@ class AppPrefs(context: Context) {
             prefs.edit().putString(KEY_DEVICE_UUID, generated).apply()
             return generated
         }
+
+    val authToken: String
+        get() {
+            val existing = prefs.getString(KEY_AUTH_TOKEN, null)?.takeIf { it.isNotBlank() }
+            if (existing != null) return existing
+            val generated = ServerSecurity.generateAuthToken()
+            prefs.edit().putString(KEY_AUTH_TOKEN, generated).apply()
+            return generated
+        }
+
+    fun rotateAuthToken(): String {
+        val next = ServerSecurity.generateAuthToken()
+        prefs.edit().putString(KEY_AUTH_TOKEN, next).apply()
+        return next
+    }
+
+    fun resetPairingIdentity(): String {
+        val nextUuid = UUID.randomUUID().toString()
+        val nextToken = ServerSecurity.generateAuthToken()
+        prefs.edit()
+            .putString(KEY_DEVICE_UUID, nextUuid)
+            .remove(KEY_LOUNGE_SCREEN_ID)
+            .putString(KEY_AUTH_TOKEN, nextToken)
+            .apply()
+        return nextToken
+    }
 
     var deviceName: String
         get() = prefs.getString(KEY_DEVICE_NAME, DEFAULT_DEVICE_NAME)
@@ -91,6 +118,7 @@ class AppPrefs(context: Context) {
             "0828119ded1c13477966434e15800ff57ddacf13ba1911c129dc2200705b0712"
 
         private const val KEY_DEVICE_UUID = "device_uuid"
+        private const val KEY_AUTH_TOKEN = "auth_token"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LOUNGE_SCREEN_ID = "lounge_screen_id"
         private const val KEY_MAX_HEIGHT = "max_height"

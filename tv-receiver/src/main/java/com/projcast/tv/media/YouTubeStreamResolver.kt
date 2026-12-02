@@ -114,7 +114,22 @@ class YouTubeStreamResolver(
                 if (resp.code == 429) {
                     throw ReCaptchaException("reCaptcha Challenge requested", request.url())
                 }
-                val body = resp.body?.string().orEmpty()
+                val maxBytes = 10L * 1024L * 1024L
+                val body = resp.body?.source()?.use { src ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0L
+                    while (true) {
+                        val read = src.read(buf)
+                        if (read == -1) break
+                        total += read
+                        if (total > maxBytes) {
+                            throw java.io.IOException("Response exceeded 10 MB limit")
+                        }
+                        out.write(buf, 0, read)
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                }.orEmpty()
                 return NpResponse(
                     resp.code,
                     resp.message,

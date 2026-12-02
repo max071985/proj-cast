@@ -3,12 +3,27 @@ package com.projcast.tv.diag
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
 
 object OtaUpdater {
+
+    const val MIN_APK_BYTES = 100_000L
+    const val MAX_APK_BYTES = 50L * 1024L * 1024L
+
+    data class ApkVerificationResult(
+        val valid: Boolean,
+        val error: String? = null
+    )
 
     fun isValidApkHeader(bytes: ByteArray): Boolean {
         return bytes.size >= 4 &&
@@ -18,12 +33,106 @@ object OtaUpdater {
             bytes[3] == 0x04.toByte()
     }
 
-    fun getUpdateFile(context: Context): File {
+    fun getUpdateDir(context: Context): File {
         val dir = File(context.cacheDir, "updates")
         if (!dir.exists()) {
             dir.mkdirs()
         }
-        return File(dir, "projcast-update.apk")
+        return dir
+    }
+
+    fun getUpdateFile(context: Context): File {
+        return File(getUpdateDir(context), "projcast-update.apk")
+    }
+
+    fun createTempUpdateFile(context: Context): File {
+        return File(getUpdateDir(context), "projcast-update.tmp")
+    }
+
+    fun verifyCertDigestsMatch(installed: Set<String>, candidate: Set<String>): Boolean {
+        return installed.isNotEmpty() && installed == candidate
+    }
+
+    fun verifyApkArchive(context: Context, apkFile: File): ApkVerificationResult {
+        val size = apkFile.length()
+        if (size < MIN_APK_BYTES || size > MAX_APK_BYTES) {
+            return ApkVerificationResult(false, "Invalid APK size ($size bytes).")
+        }
+        val header = ByteArray(4)
+        val readCount = runCatching { FileInputStream(apkFile).use { it.read(header) } }.getOrDefault(0)
+        if (readCount < 4 || !isValidApkHeader(header)) {
+            return ApkVerificationResult(false, "Invalid APK payload (bad ZIP magic bytes).")
+        }
+
+        val pm = context.packageManager
+        val sigFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
+
+        @Suppress("DEPRECATION")
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, sigFlag)
+            ?: return ApkVerificationResult(false, "Unreadable APK archive.")
+
+        if (archiveInfo.packageName != context.packageName) {
+            return ApkVerificationResult(
+                false,
+                "Package name mismatch (${archiveInfo.packageName})."
+            )
+        }
+
+        @Suppress("DEPRECATION")
+        val installedInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(sigFlag.toLong())
+                )
+            } else {
+                pm.getPackageInfo(context.packageName, sigFlag)
+            }
+        }.getOrNull() ?: return ApkVerificationResult(false, "Cannot inspect installed package.")
+
+        val candidateVersion = PackageInfoCompat.getLongVersionCode(archiveInfo)
+        val installedVersion = PackageInfoCompat.getLongVersionCode(installedInfo)
+        if (candidateVersion < installedVersion) {
+            return ApkVerificationResult(
+                false,
+                "Downgrade rejected (candidate=$candidateVersion < installed=$installedVersion)."
+            )
+        }
+
+        val installedDigests = extractCertDigests(installedInfo)
+        val candidateDigests = extractCertDigests(archiveInfo)
+        if (!verifyCertDigestsMatch(installedDigests, candidateDigests)) {
+            return ApkVerificationResult(false, "APK signing certificate mismatch.")
+        }
+
+        return ApkVerificationResult(true)
+    }
+
+    private fun extractCertDigests(info: PackageInfo): Set<String> {
+        val signatures: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = info.signingInfo
+            if (signingInfo == null) {
+                null
+            } else if (signingInfo.hasMultipleSigners()) {
+                signingInfo.apkContentsSigners
+            } else {
+                signingInfo.signingCertificateHistory
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+
+        if (signatures.isNullOrEmpty()) return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return signatures.map { sig ->
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
     }
 
     fun triggerInstall(context: Context, apkFile: File) {

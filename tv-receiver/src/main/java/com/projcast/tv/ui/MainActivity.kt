@@ -62,9 +62,14 @@ class MainActivity : AppCompatActivity() {
         updateQualityButton()
 
         binding.btnAllowUpdates.setOnClickListener {
-            if (!OtaUpdater.openUnknownAppSourcesSettings(this)) {
-                Toast.makeText(this, "Could not open Install Unknown Apps settings", Toast.LENGTH_LONG).show()
+            runtime.diagServer.armOtaWindow()
+            Toast.makeText(this, "OTA window open for 5 min", Toast.LENGTH_LONG).show()
+            if (!packageManager.canRequestPackageInstalls()) {
+                if (!OtaUpdater.openUnknownAppSourcesSettings(this)) {
+                    Toast.makeText(this, "Could not open Install Unknown Apps settings", Toast.LENGTH_LONG).show()
+                }
             }
+            renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
         }
 
         binding.btnDevOptions.setOnClickListener {
@@ -77,6 +82,13 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnRefresh.setOnClickListener {
             renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+        }
+
+        binding.btnResetPairing.setOnClickListener {
+            runtime.resetPairing()
+            lastQrUrl = null
+            renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+            Toast.makeText(this, "Pairing token & Cast identity reset", Toast.LENGTH_LONG).show()
         }
 
         binding.btnRefresh.requestFocus()
@@ -205,21 +217,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderDiagnostics(ssdpStats: SsdpStats, loungeStatus: LoungeStatus) {
-        val diag = HardwareProbe.collect(this, ssdpStats, loungeStatus)
+        val diag = HardwareProbe.collect(this, ssdpStats, loungeStatus.toPublic())
         val ip = diag.network.ipv4Address ?: "<no-lan-ip>"
-        val url = "http://$ip:8080"
-        binding.tvEndpointUrl.text = "Scan QR or open on Pixel/PC: $url"
+        val baseUrl = "http://$ip:8080"
+        val qrUrl = "$baseUrl/#token=${prefs.authToken}"
+        binding.tvEndpointUrl.text = "Scan QR or open $baseUrl  |  PIN: ${runtime.diagServer.pairingPin}"
 
-        if (ip != "<no-lan-ip>" && lastQrUrl != url) {
-            lastQrUrl = url
-            binding.ivQrCode.setImageBitmap(QrCodeGenerator.generate(url, 260))
+        if (ip != "<no-lan-ip>" && lastQrUrl != qrUrl) {
+            lastQrUrl = qrUrl
+            binding.ivQrCode.setImageBitmap(QrCodeGenerator.generate(qrUrl, 260))
         }
 
-        binding.tvSystemSummary.text = formatSystemSummary(diag)
+        binding.tvSystemSummary.text = formatSystemSummary(diag, loungeStatus)
         binding.tvCodecSummary.text = formatCodecSummary(diag)
     }
 
-    private fun formatSystemSummary(diag: DeviceDiagnostics): String {
+    private fun formatSystemSummary(diag: DeviceDiagnostics, lounge: LoungeStatus): String {
         val pkgLines = diag.packages.joinToString("\n") { pkg ->
             val mark = if (pkg.installed) "[OK] ${pkg.versionName ?: "installed"}" else "[--]"
             "  $mark ${pkg.packageName}"
@@ -229,7 +242,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             diag.network.interfaceSummary.joinToString("\n") { "  $it" }
         }
-        val lounge = diag.lounge
+        val otaRemaining = runtime.diagServer.otaGate.remainingSeconds()
 
         return buildString {
             appendLine("=== DEVICE & RAM ===")
@@ -240,12 +253,12 @@ class MainActivity : AppCompatActivity() {
                 "RAM    : ${diag.memory.availableMb} MB free / ${diag.memory.totalMb} MB total " +
                     "(lowMem=${diag.memory.isLowMemory})"
             )
-            appendLine("OTA OK : ${diag.canInstallUpdates}")
+            appendLine("OTA OK : ${diag.canInstallUpdates} (armed=${if (otaRemaining > 0) "${otaRemaining}s" else "no"})")
             appendLine()
             appendLine("=== YOUTUBE CAST (DIAL + LOUNGE) ===")
-            appendLine("Lounge : ${if (lounge?.connected == true) "CONNECTED" else "CONNECTING"} (clients=${lounge?.connectedClients ?: 0})")
-            lounge?.pairingCode?.let { appendLine("TV Code: $it") }
-            lounge?.lastError?.let { appendLine("YT Err : $it") }
+            appendLine("Lounge : ${if (lounge.connected) "CONNECTED" else "CONNECTING"} (clients=${lounge.connectedClients})")
+            lounge.pairingCode?.let { appendLine("TV Code: $it") }
+            lounge.lastError?.let { appendLine("YT Err : $it") }
             appendLine()
             appendLine("=== NETWORK & SSDP ===")
             appendLine(ifaceLines)

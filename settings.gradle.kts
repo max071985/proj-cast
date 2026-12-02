@@ -11,7 +11,14 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        maven("https://jitpack.io")
+        exclusiveContent {
+            forRepository {
+                maven("https://jitpack.io")
+            }
+            filter {
+                includeGroupByRegex("com\\.github\\.[Tt]eam[Nn]ew[Pp]ipe.*")
+            }
+        }
     }
 }
 

@@ -8,7 +8,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
-import io.ktor.server.request.receiveText
+import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
@@ -16,8 +16,10 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.delete
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 
 private val VIDEO_ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
 
@@ -55,7 +57,7 @@ fun Route.registerDialRoutes(
     }
 
     suspend fun handleYouTubeLaunch(call: ApplicationCall) {
-        val body = runCatching { call.receiveText() }.getOrDefault("")
+        val body = readBoundedBody(call, maxBytes = 8192)
         val params = DialXmlBuilder.parseFormBody(body)
         loungeClient.recordDialPost(body)
         loungeClient.start()
@@ -97,6 +99,25 @@ fun Route.registerDialRoutes(
         }
         call.respond(HttpStatusCode.OK, "")
     }
+}
+
+private suspend fun readBoundedBody(call: ApplicationCall, maxBytes: Int): String {
+    return runCatching {
+        val channel = call.receiveChannel()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(1024)
+        var total = 0
+        while (total < maxBytes) {
+            val toRead = minOf(buf.size, maxBytes - total)
+            val read = channel.readAvailable(buf, 0, toRead)
+            if (read == -1) break
+            if (read > 0) {
+                out.write(buf, 0, read)
+                total += read
+            }
+        }
+        out.toString(Charsets.UTF_8.name())
+    }.getOrDefault("")
 }
 
 private fun resolveHostIp(call: ApplicationCall): String {

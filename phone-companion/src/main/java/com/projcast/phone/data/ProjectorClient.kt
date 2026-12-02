@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -39,6 +40,8 @@ class ProjectorClient(context: Context) {
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     private val _projectorIp = MutableStateFlow(prefs.projectorIp)
@@ -46,6 +49,12 @@ class ProjectorClient(context: Context) {
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.SEARCHING)
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
+
+    private val _pairingRequired = MutableStateFlow(prefs.authToken.isNullOrBlank())
+    val pairingRequired: StateFlow<Boolean> = _pairingRequired.asStateFlow()
+
+    private val _pendingShareTarget = MutableStateFlow<String?>(null)
+    val pendingShareTarget: StateFlow<String?> = _pendingShareTarget.asStateFlow()
 
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
@@ -64,6 +73,52 @@ class ProjectorClient(context: Context) {
     private var reconnectJob: Job? = null
     private var pendingCastTarget: String? = null
 
+    private fun buildApiUrl(ip: String, vararg segments: String): HttpUrl? {
+        val cleanIp = ip.trim()
+        if (!ProjectorDiscovery.isValidLanIpv4(cleanIp)) return null
+        val builder = HttpUrl.Builder()
+            .scheme("http")
+            .host(cleanIp)
+            .port(8080)
+        for (seg in segments) {
+            builder.addPathSegment(seg)
+        }
+        return builder.build()
+    }
+
+    private fun authorizedRequest(url: HttpUrl): Request.Builder {
+        val builder = Request.Builder().url(url)
+        prefs.authToken?.let { token ->
+            builder.header("Authorization", "Bearer $token")
+        }
+        return builder
+    }
+
+    private fun handleUnauthorized() {
+        reconnectJob?.cancel()
+        webSocket?.close(1000, "auth required")
+        webSocket = null
+        _pairingRequired.value = true
+        _connectionStatus.value = ConnectionStatus.OFFLINE
+    }
+
+    fun stageSharedTarget(target: String) {
+        val clean = target.trim()
+        if (clean.isNotEmpty()) {
+            _pendingShareTarget.value = clean
+        }
+    }
+
+    fun confirmSharedTarget() {
+        val target = _pendingShareTarget.value ?: return
+        _pendingShareTarget.value = null
+        queueOrPlay(target)
+    }
+
+    fun dismissSharedTarget() {
+        _pendingShareTarget.value = null
+    }
+
     fun discoverAndConnect() {
         discoveryJob?.cancel()
         discoveryJob = scope.launch {
@@ -71,7 +126,8 @@ class ProjectorClient(context: Context) {
             val foundIp = ProjectorDiscovery.discoverProjectorIp(
                 context = appContext,
                 lastKnownIp = prefs.projectorIp,
-                httpClient = httpClient
+                httpClient = httpClient,
+                expectedUuid = prefs.projectorUuid
             )
             if (foundIp != null) {
                 connectToIp(foundIp)
@@ -83,12 +139,18 @@ class ProjectorClient(context: Context) {
 
     fun setManualIp(ip: String) {
         val clean = ip.trim()
-        if (clean.isBlank()) return
+        if (!ProjectorDiscovery.isValidLanIpv4(clean)) {
+            _snackbarMessage.tryEmit("Enter a valid LAN IPv4 address")
+            return
+        }
         discoveryJob?.cancel()
         scope.launch {
             _connectionStatus.value = ConnectionStatus.SEARCHING
             val alive = ProjectorDiscovery.isProjCastAlive(clean, httpClient)
             if (alive) {
+                if (prefs.projectorIp != clean) {
+                    prefs.projectorUuid = null
+                }
                 connectToIp(clean)
                 _snackbarMessage.tryEmit("Connected to $clean")
             } else {
@@ -98,15 +160,59 @@ class ProjectorClient(context: Context) {
         }
     }
 
+    fun pairWithPin(pin: String) {
+        val ip = _projectorIp.value
+        val cleanPin = pin.filter { it.isDigit() }
+        if (ip.isNullOrBlank() || cleanPin.length != 6) {
+            _snackbarMessage.tryEmit("Enter the 6-digit PIN from the projector")
+            return
+        }
+        val url = buildApiUrl(ip, "api", "pair") ?: return
+        scope.launch {
+            val body = json.encodeToString(PairRequest(cleanPin)).toRequestBody(jsonMediaType)
+            val req = Request.Builder().url(url).post(body).build()
+            runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> {
+                            val pair = json.decodeFromString<PairResponse>(resp.body?.string().orEmpty())
+                            prefs.authToken = pair.token
+                            prefs.projectorUuid = pair.deviceUuid
+                            _pairingRequired.value = false
+                            _snackbarMessage.tryEmit("Paired with projector")
+                            connectToIp(ip)
+                        }
+                        resp.code == 429 -> _snackbarMessage.tryEmit("Too many PIN attempts. Wait 60s.")
+                        else -> _snackbarMessage.tryEmit("Invalid pairing PIN")
+                    }
+                }
+            }.onFailure {
+                _snackbarMessage.tryEmit("Pairing error: ${it.message}")
+            }
+        }
+    }
+
+    fun unpair() {
+        prefs.authToken = null
+        prefs.projectorUuid = null
+        handleUnauthorized()
+        _snackbarMessage.tryEmit("Unpaired from projector")
+    }
+
     fun queueOrPlay(target: String) {
         val clean = target.trim()
         if (clean.isEmpty()) return
-        if (_connectionStatus.value == ConnectionStatus.CONNECTED && !_projectorIp.value.isNullOrBlank()) {
+        if (_connectionStatus.value == ConnectionStatus.CONNECTED &&
+            !_projectorIp.value.isNullOrBlank() &&
+            !_pairingRequired.value
+        ) {
             play(clean)
         } else {
             pendingCastTarget = clean
-            _snackbarMessage.tryEmit("Finding projector to cast...")
-            if (_connectionStatus.value == ConnectionStatus.OFFLINE) {
+            _snackbarMessage.tryEmit(
+                if (_pairingRequired.value) "Pair with projector first to cast" else "Finding projector to cast..."
+            )
+            if (_connectionStatus.value == ConnectionStatus.OFFLINE && !_pairingRequired.value) {
                 discoverAndConnect()
             }
         }
@@ -119,15 +225,16 @@ class ProjectorClient(context: Context) {
             _snackbarMessage.tryEmit("Projector not connected")
             return
         }
+        val url = buildApiUrl(ip, "api", "play") ?: return
         scope.launch {
             val payload = json.encodeToString(PlayRequest(clean)).toRequestBody(jsonMediaType)
-            val req = Request.Builder()
-                .url("http://$ip:8080/api/play")
-                .post(payload)
-                .build()
+            val req = authorizedRequest(url).post(payload).build()
             runCatching {
                 httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
+                    if (resp.code == 401) {
+                        handleUnauthorized()
+                        _snackbarMessage.tryEmit("Pairing required")
+                    } else if (!resp.isSuccessful) {
                         _snackbarMessage.tryEmit("Cast failed (HTTP ${resp.code})")
                     } else {
                         val body = resp.body?.string().orEmpty()
@@ -148,12 +255,14 @@ class ProjectorClient(context: Context) {
             if (ws.send(msg)) return
         }
         val ip = _projectorIp.value ?: return
+        val url = buildApiUrl(ip, "api", "control") ?: return
         scope.launch {
-            val req = Request.Builder()
-                .url("http://$ip:8080/api/control")
-                .post(msg.toRequestBody(jsonMediaType))
-                .build()
-            runCatching { httpClient.newCall(req).execute().close() }
+            val req = authorizedRequest(url).post(msg.toRequestBody(jsonMediaType)).build()
+            runCatching {
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 401) handleUnauthorized()
+                }
+            }
         }
     }
 
@@ -167,11 +276,14 @@ class ProjectorClient(context: Context) {
 
     fun refreshFavorites() {
         val ip = _projectorIp.value ?: return
+        val url = buildApiUrl(ip, "api", "favorites") ?: return
         scope.launch {
-            val req = Request.Builder().url("http://$ip:8080/api/favorites").get().build()
+            val req = authorizedRequest(url).get().build()
             runCatching {
                 httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
+                    if (resp.code == 401) {
+                        handleUnauthorized()
+                    } else if (resp.isSuccessful) {
                         val list = json.decodeFromString<List<String>>(resp.body?.string().orEmpty())
                         _favorites.value = list
                     }
@@ -184,12 +296,15 @@ class ProjectorClient(context: Context) {
         val clean = channel.trim().removePrefix("@").lowercase()
         val ip = _projectorIp.value ?: return
         if (clean.isBlank()) return
+        val url = buildApiUrl(ip, "api", "favorites") ?: return
         scope.launch {
             val payload = json.encodeToString(FavoriteRequest(clean)).toRequestBody(jsonMediaType)
-            val req = Request.Builder().url("http://$ip:8080/api/favorites").post(payload).build()
+            val req = authorizedRequest(url).post(payload).build()
             runCatching {
                 httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
+                    if (resp.code == 401) {
+                        handleUnauthorized()
+                    } else if (resp.isSuccessful) {
                         _favorites.value = json.decodeFromString(resp.body?.string().orEmpty())
                         _snackbarMessage.tryEmit("Saved $clean")
                     }
@@ -200,14 +315,14 @@ class ProjectorClient(context: Context) {
 
     fun removeFavorite(channel: String) {
         val ip = _projectorIp.value ?: return
+        val url = buildApiUrl(ip, "api", "favorites", channel) ?: return
         scope.launch {
-            val req = Request.Builder()
-                .url("http://$ip:8080/api/favorites/$channel")
-                .delete()
-                .build()
+            val req = authorizedRequest(url).delete().build()
             runCatching {
                 httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
+                    if (resp.code == 401) {
+                        handleUnauthorized()
+                    } else if (resp.isSuccessful) {
                         _favorites.value = json.decodeFromString(resp.body?.string().orEmpty())
                     }
                 }
@@ -217,11 +332,14 @@ class ProjectorClient(context: Context) {
 
     fun loadConfig() {
         val ip = _projectorIp.value ?: return
+        val url = buildApiUrl(ip, "api", "config") ?: return
         scope.launch {
-            val req = Request.Builder().url("http://$ip:8080/api/config").get().build()
+            val req = authorizedRequest(url).get().build()
             runCatching {
                 httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
+                    if (resp.code == 401) {
+                        handleUnauthorized()
+                    } else if (resp.isSuccessful) {
                         _config.value = json.decodeFromString(resp.body?.string().orEmpty())
                     }
                 }
@@ -231,14 +349,16 @@ class ProjectorClient(context: Context) {
 
     fun saveConfig(payload: ConfigPayload) {
         val ip = _projectorIp.value ?: return
+        val url = buildApiUrl(ip, "api", "config") ?: return
         scope.launch {
-            val req = Request.Builder()
-                .url("http://$ip:8080/api/config")
+            val req = authorizedRequest(url)
                 .post(json.encodeToString(payload).toRequestBody(jsonMediaType))
                 .build()
             runCatching {
                 httpClient.newCall(req).execute().use { resp ->
-                    if (resp.isSuccessful) {
+                    if (resp.code == 401) {
+                        handleUnauthorized()
+                    } else if (resp.isSuccessful) {
                         _config.value = json.decodeFromString(resp.body?.string().orEmpty())
                         _snackbarMessage.tryEmit("Settings saved")
                     }
@@ -248,8 +368,15 @@ class ProjectorClient(context: Context) {
     }
 
     private suspend fun connectToIp(ip: String) = withContext(Dispatchers.IO) {
+        if (!ProjectorDiscovery.isValidLanIpv4(ip)) return@withContext
         prefs.projectorIp = ip
         _projectorIp.value = ip
+        if (prefs.authToken.isNullOrBlank()) {
+            _pairingRequired.value = true
+            _connectionStatus.value = ConnectionStatus.OFFLINE
+            return@withContext
+        }
+        _pairingRequired.value = false
         openWebSocket(ip)
         refreshFavorites()
         loadConfig()
@@ -260,12 +387,23 @@ class ProjectorClient(context: Context) {
     }
 
     private fun openWebSocket(ip: String) {
+        if (!ProjectorDiscovery.isValidLanIpv4(ip)) return
+        val token = prefs.authToken
+        if (token.isNullOrBlank()) {
+            _pairingRequired.value = true
+            _connectionStatus.value = ConnectionStatus.OFFLINE
+            return
+        }
         reconnectJob?.cancel()
         webSocket?.close(1000, "reconnect")
-        val req = Request.Builder().url("ws://$ip:8080/ws/control").build()
+        val req = Request.Builder()
+            .url("ws://$ip:8080/ws/control")
+            .header("Authorization", "Bearer $token")
+            .build()
         webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 _connectionStatus.value = ConnectionStatus.CONNECTED
+                _pairingRequired.value = false
                 pendingCastTarget?.let { target ->
                     pendingCastTarget = null
                     play(target)
@@ -278,12 +416,18 @@ class ProjectorClient(context: Context) {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                _connectionStatus.value = ConnectionStatus.OFFLINE
-                scheduleReconnect(ip)
+                if (response?.code == 401 || response?.code == 403) {
+                    handleUnauthorized()
+                } else {
+                    _connectionStatus.value = ConnectionStatus.OFFLINE
+                    scheduleReconnect(ip)
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (code != 1000) {
+                if (code == 1008) {
+                    handleUnauthorized()
+                } else if (code != 1000) {
                     _connectionStatus.value = ConnectionStatus.OFFLINE
                     scheduleReconnect(ip)
                 }
@@ -292,11 +436,12 @@ class ProjectorClient(context: Context) {
     }
 
     private fun scheduleReconnect(ip: String) {
+        if (_pairingRequired.value) return
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             delay(2500L)
-            if (isActive && _projectorIp.value == ip) {
-                if (ProjectorDiscovery.isProjCastAlive(ip, httpClient)) {
+            if (isActive && _projectorIp.value == ip && !_pairingRequired.value) {
+                if (ProjectorDiscovery.isProjCastAlive(ip, httpClient, prefs.projectorUuid)) {
                     openWebSocket(ip)
                 }
             }

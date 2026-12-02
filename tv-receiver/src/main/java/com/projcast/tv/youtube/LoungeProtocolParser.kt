@@ -11,7 +11,24 @@ import kotlinx.serialization.json.longOrNull
 
 object LoungeProtocolParser {
 
+    val YOUTUBE_VIDEO_ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
+    const val MAX_QUEUE_SIZE = 200
+    const val MAX_LONG_POLL_BUFFER_CHARS = 256 * 1024
+
     private val json = Json { ignoreUnknownKeys = true }
+
+    fun isValidVideoId(id: String?): Boolean {
+        val trimmed = id?.trim() ?: return false
+        return YOUTUBE_VIDEO_ID_REGEX.matches(trimmed)
+    }
+
+    fun sanitizeVideoIdList(raw: String?, maxSize: Int = MAX_QUEUE_SIZE): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return raw.split(',')
+            .map { it.trim() }
+            .filter { isValidVideoId(it) }
+            .take(maxSize)
+    }
 
     fun parseChunk(jsonText: String): List<LoungeEvent> {
         val trimmed = jsonText.trim()

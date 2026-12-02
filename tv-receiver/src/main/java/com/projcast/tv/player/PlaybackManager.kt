@@ -20,6 +20,7 @@ import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.ui.PlayerView
 import com.projcast.tv.media.AppPrefs
+import com.projcast.tv.media.MediaNetworkGuard
 import com.projcast.tv.media.MediaUrlParser
 import com.projcast.tv.media.ParsedMediaTarget
 import com.projcast.tv.media.PlaybackSource
@@ -79,6 +80,9 @@ class PlaybackManager(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(false)
+        .dns(MediaNetworkGuard.safeDns)
+        .addInterceptor(MediaNetworkGuard.strictSchemeInterceptor)
         .build()
 
     private val twitchResolver = TwitchStreamResolver(httpClient, prefs)
@@ -151,7 +155,7 @@ class PlaybackManager(
                     it.copy(
                         status = PlaybackState.STATUS_ERROR,
                         subtitle = "",
-                        error = "${t.javaClass.simpleName}: ${t.message}"
+                        error = "Stream error (${t.javaClass.simpleName})"
                     )
                 }
             }
@@ -269,7 +273,7 @@ class PlaybackManager(
                 _state.update {
                     it.copy(
                         status = PlaybackState.STATUS_ERROR,
-                        error = "Playback error (${error.errorCodeName}): ${error.message}"
+                        error = "Playback error (${error.errorCodeName})"
                     )
                 }
             }
