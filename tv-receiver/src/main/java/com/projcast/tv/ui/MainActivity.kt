@@ -2,6 +2,8 @@ package com.projcast.tv.ui
 
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.KeyEvent
@@ -10,23 +12,30 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.projcast.tv.databinding.ActivityMainBinding
 import com.projcast.tv.diag.DeviceDiagnostics
+import com.projcast.tv.diag.GitHubReleaseUpdater
 import com.projcast.tv.diag.HardwareProbe
 import com.projcast.tv.diag.OtaUpdater
 import com.projcast.tv.diag.SsdpStats
+import com.projcast.tv.diag.UpdateCheckResult
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
 import com.projcast.tv.service.DiscoveryForegroundService
 import com.projcast.tv.service.ProjCastRuntime
 import com.projcast.tv.youtube.LoungeStatus
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,6 +47,8 @@ class MainActivity : AppCompatActivity() {
     private var lastQrUrl: String? = null
     private var osdHideJob: Job? = null
     private var lastRenderedStatus: String = PlaybackState.STATUS_IDLE
+    private var updateCheckRunning = false
+    private val diagRefreshSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,15 +72,90 @@ class MainActivity : AppCompatActivity() {
         }
         updateQualityButton()
 
+        binding.btnDialToggle.setOnClickListener {
+            val next = !prefs.dialEnabled
+            runtime.setDialEnabled(next)
+            updateDialButton()
+            renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+            Toast.makeText(
+                this,
+                if (next) "YouTube DIAL Cast enabled" else "YouTube DIAL Cast disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        updateDialButton()
+
         binding.btnAllowUpdates.setOnClickListener {
             runtime.diagServer.armOtaWindow()
-            Toast.makeText(this, "OTA window open for 5 min", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "OTA window open for 5 min (see one-time code)", Toast.LENGTH_LONG).show()
             if (!packageManager.canRequestPackageInstalls()) {
                 if (!OtaUpdater.openUnknownAppSourcesSettings(this)) {
                     Toast.makeText(this, "Could not open Install Unknown Apps settings", Toast.LENGTH_LONG).show()
                 }
             }
             renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+        }
+
+        binding.btnCheckUpdate.setOnClickListener {
+            if (updateCheckRunning) return@setOnClickListener
+            lifecycleScope.launch {
+                updateCheckRunning = true
+                binding.btnCheckUpdate.isEnabled = false
+                binding.btnCheckUpdate.text = "Checking..."
+                try {
+                    when (val res = GitHubReleaseUpdater.checkLatestRelease(this@MainActivity, playbackManager.httpClient)) {
+                        is UpdateCheckResult.UpToDate -> {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Already up to date (${res.currentVersion})",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        is UpdateCheckResult.Error -> {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Update check failed: ${res.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        is UpdateCheckResult.UpdateAvailable -> {
+                            if (!packageManager.canRequestPackageInstalls()) {
+                                OtaUpdater.openUnknownAppSourcesSettings(this@MainActivity)
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Update ${res.latestTag} found — enable Install Unknown Apps then tap Check Update again",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            } else {
+                                binding.btnCheckUpdate.text = "Downloading..."
+                                val dl = GitHubReleaseUpdater.downloadAndVerifyUpdate(
+                                    this@MainActivity,
+                                    playbackManager.httpClient,
+                                    res
+                                )
+                                if (dl.success && dl.file != null) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Installing ${res.latestTag}...",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                    OtaUpdater.triggerInstall(this@MainActivity, dl.file)
+                                } else {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Update failed: ${dl.error ?: "Unknown error"}",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    updateCheckRunning = false
+                    binding.btnCheckUpdate.isEnabled = true
+                    binding.btnCheckUpdate.text = "Check Update"
+                }
+            }
         }
 
         binding.btnDevOptions.setOnClickListener {
@@ -96,18 +182,39 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch {
-                    runtime.ssdpResponder.stats.collect { stats ->
-                        renderDiagnostics(stats, runtime.loungeClient.status.value)
+                    diagRefreshSignal.conflate().collect {
+                        val ssdp = runtime.ssdpResponder.stats.value
+                        val lounge = runtime.loungeClient.status.value
+                        val diag = withContext(Dispatchers.Default) {
+                            HardwareProbe.collect(this@MainActivity, ssdp, lounge.toPublic())
+                        }
+                        applyDiagnostics(diag, lounge)
+                        delay(250L)
                     }
                 }
                 launch {
-                    runtime.loungeClient.status.collect { lounge ->
-                        renderDiagnostics(runtime.ssdpResponder.stats.value, lounge)
+                    runtime.ssdpResponder.stats.collect {
+                        diagRefreshSignal.tryEmit(Unit)
+                    }
+                }
+                launch {
+                    runtime.loungeClient.status.collect {
+                        diagRefreshSignal.tryEmit(Unit)
                     }
                 }
                 launch {
                     runtime.networkMonitor.currentIpv4.collect {
-                        renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+                        diagRefreshSignal.tryEmit(Unit)
+                    }
+                }
+                launch {
+                    runtime.diagServer.pairingPinFlow.collect {
+                        diagRefreshSignal.tryEmit(Unit)
+                    }
+                }
+                launch {
+                    runtime.diagServer.otaArmedState.collect {
+                        diagRefreshSignal.tryEmit(Unit)
                     }
                 }
                 launch {
@@ -122,9 +229,13 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         playbackManager.attachPlayerView(binding.playerView)
+        val isIdle = playbackManager.state.value.status == PlaybackState.STATUS_IDLE
+        runtime.diagServer.setStandbyPairingVisible(isIdle)
+        diagRefreshSignal.tryEmit(Unit)
     }
 
     override fun onStop() {
+        runtime.diagServer.setStandbyPairingVisible(false)
         playbackManager.attachPlayerView(null)
         super.onStop()
     }
@@ -168,6 +279,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderPlaybackState(state: PlaybackState) {
         val isIdle = state.status == PlaybackState.STATUS_IDLE
+        val isVisible = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        runtime.diagServer.setStandbyPairingVisible(isVisible && isIdle)
         binding.layoutStandby.visibility = if (isIdle) View.VISIBLE else View.GONE
         binding.layoutPlayer.visibility = if (isIdle) View.GONE else View.VISIBLE
 
@@ -216,12 +329,22 @@ class MainActivity : AppCompatActivity() {
         binding.btnQualityToggle.text = "Cap: ${prefs.maxHeight}p"
     }
 
+    private fun updateDialButton() {
+        binding.btnDialToggle.text = if (prefs.dialEnabled) "DIAL: ON" else "DIAL: OFF"
+    }
+
     private fun renderDiagnostics(ssdpStats: SsdpStats, loungeStatus: LoungeStatus) {
         val diag = HardwareProbe.collect(this, ssdpStats, loungeStatus.toPublic())
+        applyDiagnostics(diag, loungeStatus)
+    }
+
+    private fun applyDiagnostics(diag: DeviceDiagnostics, loungeStatus: LoungeStatus) {
         val ip = diag.network.ipv4Address ?: "<no-lan-ip>"
-        val baseUrl = "http://$ip:8080"
-        val qrUrl = "$baseUrl/#token=${prefs.authToken}"
-        binding.tvEndpointUrl.text = "Scan QR or open $baseUrl  |  PIN: ${runtime.diagServer.pairingPin}"
+        val baseUrl = "https://$ip:8443"
+        val pin = runtime.diagServer.currentPairingPin()
+        val tls = runtime.diagServer.currentTlsBundle()
+        val qrUrl = "$baseUrl/#code=$pin&fp=${tls.spkiSha256Hex}"
+        binding.tvEndpointUrl.text = "Open $baseUrl  |  Code: $pin  |  SPKI: ${tls.shortFingerprint}"
 
         if (ip != "<no-lan-ip>" && lastQrUrl != qrUrl) {
             lastQrUrl = qrUrl
@@ -243,9 +366,22 @@ class MainActivity : AppCompatActivity() {
             diag.network.interfaceSummary.joinToString("\n") { "  $it" }
         }
         val otaRemaining = runtime.diagServer.otaGate.remainingSeconds()
+        val otaCode = runtime.diagServer.otaGate.currentCode()
+        val tls = runtime.diagServer.currentTlsBundle()
+        val pkgInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+        }.getOrNull()
+        val appVer = pkgInfo?.versionName ?: "?"
+        val appCode = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) } ?: 0L
 
         return buildString {
             appendLine("=== DEVICE & RAM ===")
+            appendLine("App    : v$appVer (code $appCode)")
             appendLine("Device : ${diag.manufacturer} ${diag.model}")
             appendLine("OS     : Android ${diag.androidRelease} (SDK ${diag.sdkInt})")
             appendLine("ABIs   : ${diag.abis.joinToString(", ")}")
@@ -253,9 +389,15 @@ class MainActivity : AppCompatActivity() {
                 "RAM    : ${diag.memory.availableMb} MB free / ${diag.memory.totalMb} MB total " +
                     "(lowMem=${diag.memory.isLowMemory})"
             )
+            appendLine("TLS    : ${tls.shortFingerprint}")
             appendLine("OTA OK : ${diag.canInstallUpdates} (armed=${if (otaRemaining > 0) "${otaRemaining}s" else "no"})")
+            if (otaRemaining > 0 && otaCode != null) {
+                appendLine("OTA Code: $otaCode")
+                appendLine("SPKI Pin: ${tls.spkiSha256Base64}")
+            }
             appendLine()
             appendLine("=== YOUTUBE CAST (DIAL + LOUNGE) ===")
+            appendLine("DIAL   : ${if (prefs.dialEnabled) "ENABLED (:8080)" else "DISABLED"}")
             appendLine("Lounge : ${if (lounge.connected) "CONNECTED" else "CONNECTING"} (clients=${lounge.connectedClients})")
             lounge.pairingCode?.let { appendLine("TV Code: $it") }
             lounge.lastError?.let { appendLine("YT Err : $it") }

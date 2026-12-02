@@ -3,6 +3,7 @@ package com.projcast.tv.service
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import com.projcast.tv.diag.LocalTlsKeyStore
 import com.projcast.tv.diag.ParityDiagServer
 import com.projcast.tv.discovery.SsdpDialResponder
 import com.projcast.tv.media.AppPrefs
@@ -16,21 +17,39 @@ class ProjCastRuntime private constructor(context: Context) {
 
     val prefs = AppPrefs(appContext)
     val playbackManager = PlaybackManager(appContext, prefs)
+    val tlsKeyStore = LocalTlsKeyStore(appContext) { prefs.getOrCreateTlsKeystorePassword() }
+
+    val networkMonitor: NetworkMonitor = NetworkMonitor(appContext) { newIp ->
+        if (!newIp.isNullOrBlank()) {
+            if (tlsKeyStore.ensureSanForIp(newIp)) {
+                diagServer.restartForSanUpdate()
+            }
+            ssdpResponder.rebind()
+            loungeClient.reconnectNow()
+        }
+    }
+
     val ssdpResponder = SsdpDialResponder(
         context = appContext,
         deviceUuidProvider = { prefs.deviceUuid },
-        httpPort = 8080
+        httpPort = 8080,
+        activeInterfacesProvider = { networkMonitor.activeInterfaces.value },
+        dialEnabledProvider = { prefs.dialEnabled }
     )
+
     val loungeClient = LoungeSessionClient(
         prefs = prefs,
         playbackManager = playbackManager,
         onWakePlayerUi = ::wakePlayerUi
     )
+
     val diagServer = ParityDiagServer(
         context = appContext,
         playbackManager = playbackManager,
         ssdpResponder = ssdpResponder,
         loungeClient = loungeClient,
+        tlsKeyStore = tlsKeyStore,
+        activeInterfacesProvider = { networkMonitor.activeInterfaces.value },
         onWakePlayerUi = ::wakePlayerUi,
         onUpdateReceived = {
             Toast.makeText(
@@ -40,12 +59,6 @@ class ProjCastRuntime private constructor(context: Context) {
             ).show()
         }
     )
-    val networkMonitor = NetworkMonitor(appContext) { newIp ->
-        if (!newIp.isNullOrBlank()) {
-            ssdpResponder.rebind()
-            loungeClient.reconnectNow()
-        }
-    }
 
     @Volatile
     private var started = false
@@ -55,16 +68,32 @@ class ProjCastRuntime private constructor(context: Context) {
         if (started) return
         started = true
         networkMonitor.start()
-        ssdpResponder.start()
-        loungeClient.start()
+        if (prefs.dialEnabled) {
+            ssdpResponder.start()
+            loungeClient.start()
+        }
         diagServer.start()
+    }
+
+    fun setDialEnabled(enabled: Boolean) {
+        prefs.dialEnabled = enabled
+        if (enabled) {
+            ssdpResponder.start()
+            loungeClient.start()
+        } else {
+            ssdpResponder.stop()
+            loungeClient.stop()
+        }
     }
 
     fun resetPairing() {
         prefs.resetPairingIdentity()
         diagServer.rotatePairingPin()
-        loungeClient.resetAndReconnect()
-        ssdpResponder.rebind()
+        diagServer.restartForTlsRotation()
+        if (prefs.dialEnabled) {
+            loungeClient.resetAndReconnect()
+            ssdpResponder.rebind()
+        }
     }
 
     fun wakePlayerUi() {

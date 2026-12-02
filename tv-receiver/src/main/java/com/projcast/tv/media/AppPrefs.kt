@@ -2,7 +2,17 @@ package com.projcast.tv.media
 
 import android.content.Context
 import com.projcast.tv.diag.ServerSecurity
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.util.UUID
+
+@Serializable
+data class SessionRecord(
+    val tokenHash: String,
+    val createdAtMs: Long,
+    val lastUsedAtMs: Long = createdAtMs
+)
 
 class AppPrefs(context: Context) {
 
@@ -10,6 +20,16 @@ class AppPrefs(context: Context) {
         "projcast_prefs",
         Context.MODE_PRIVATE
     )
+
+    private val json = Json { ignoreUnknownKeys = true }
+    private var cachedSessions: MutableList<SessionRecord>? = null
+
+    init {
+        // Remove any legacy single static plaintext auth token
+        if (prefs.contains(KEY_LEGACY_AUTH_TOKEN)) {
+            prefs.edit().remove(KEY_LEGACY_AUTH_TOKEN).apply()
+        }
+    }
 
     val deviceUuid: String
         get() {
@@ -20,30 +40,110 @@ class AppPrefs(context: Context) {
             return generated
         }
 
-    val authToken: String
-        get() {
-            val existing = prefs.getString(KEY_AUTH_TOKEN, null)?.takeIf { it.isNotBlank() }
-            if (existing != null) return existing
-            val generated = ServerSecurity.generateAuthToken()
-            prefs.edit().putString(KEY_AUTH_TOKEN, generated).apply()
-            return generated
+    var dialEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DIAL_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_DIAL_ENABLED, value).apply()
         }
 
-    fun rotateAuthToken(): String {
-        val next = ServerSecurity.generateAuthToken()
-        prefs.edit().putString(KEY_AUTH_TOKEN, next).apply()
-        return next
+    @Synchronized
+    fun getOrCreateTlsKeystorePassword(): CharArray {
+        val existing = SecretStore.getSecret(prefs, KEY_TLS_PASSWORD)
+        if (!existing.isNullOrBlank()) {
+            return existing.toCharArray()
+        }
+        val generated = ServerSecurity.generateAuthToken()
+        SecretStore.putSecret(prefs, KEY_TLS_PASSWORD, generated)
+        return generated.toCharArray()
     }
 
-    fun resetPairingIdentity(): String {
+    @Synchronized
+    fun addSessionToken(token: String) {
+        val clean = token.trim()
+        if (clean.isBlank()) return
+        val now = System.currentTimeMillis()
+        val hash = ServerSecurity.sha256Hex(clean)
+        val current = loadSessions(now)
+        current.removeAll { ServerSecurity.constantTimeEquals(it.tokenHash, hash) }
+        current.add(SessionRecord(tokenHash = hash, createdAtMs = now, lastUsedAtMs = now))
+        while (current.size > MAX_SESSION_TOKENS) {
+            current.removeAt(0)
+        }
+        cachedSessions = current
+        SecretStore.putSecret(prefs, KEY_SESSION_TOKENS, json.encodeToString(current))
+    }
+
+    @Synchronized
+    fun isValidSessionToken(candidate: String?): Boolean {
+        val clean = candidate?.trim()
+        if (clean.isNullOrBlank()) return false
+        val now = System.currentTimeMillis()
+        val sessions = loadSessions(now)
+        if (sessions.isEmpty()) return false
+        val candidateHash = ServerSecurity.sha256Hex(clean)
+        var matchedIdx = -1
+        for (i in sessions.indices) {
+            if (ServerSecurity.constantTimeEquals(candidateHash, sessions[i].tokenHash)) {
+                matchedIdx = i
+            }
+        }
+        if (matchedIdx >= 0) {
+            sessions[matchedIdx] = sessions[matchedIdx].copy(lastUsedAtMs = now)
+            return true
+        }
+        return false
+    }
+
+    @Synchronized
+    fun clearSessionTokens() {
+        cachedSessions = mutableListOf()
+        SecretStore.putSecret(prefs, KEY_SESSION_TOKENS, null)
+    }
+
+    private fun loadSessions(nowMs: Long): MutableList<SessionRecord> {
+        val existing = cachedSessions
+        if (existing != null) {
+            val removed = existing.removeAll { nowMs - it.createdAtMs > SESSION_TTL_MS }
+            if (removed) {
+                SecretStore.putSecret(prefs, KEY_SESSION_TOKENS, json.encodeToString(existing))
+            }
+            return existing
+        }
+
+        val raw = SecretStore.getSecret(prefs, KEY_SESSION_TOKENS)
+        if (raw.isNullOrBlank()) {
+            return mutableListOf<SessionRecord>().also { cachedSessions = it }
+        }
+
+        var dirty = false
+        val parsed = runCatching { json.decodeFromString<List<SessionRecord>>(raw) }.getOrNull()
+        val records = if (parsed != null) {
+            parsed.filter { it.tokenHash.isNotBlank() }.toMutableList()
+        } else {
+            val legacy = runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+            dirty = legacy.isNotEmpty()
+            legacy.filter { it.isNotBlank() }.map { tok ->
+                SessionRecord(tokenHash = ServerSecurity.sha256Hex(tok.trim()), createdAtMs = nowMs, lastUsedAtMs = nowMs)
+            }.toMutableList()
+        }
+
+        if (records.removeAll { nowMs - it.createdAtMs > SESSION_TTL_MS }) {
+            dirty = true
+        }
+        if (dirty) {
+            SecretStore.putSecret(prefs, KEY_SESSION_TOKENS, json.encodeToString(records))
+        }
+        cachedSessions = records
+        return records
+    }
+
+    fun resetPairingIdentity() {
         val nextUuid = UUID.randomUUID().toString()
-        val nextToken = ServerSecurity.generateAuthToken()
         prefs.edit()
             .putString(KEY_DEVICE_UUID, nextUuid)
-            .remove(KEY_LOUNGE_SCREEN_ID)
-            .putString(KEY_AUTH_TOKEN, nextToken)
             .apply()
-        return nextToken
+        loungeScreenId = null
+        clearSessionTokens()
     }
 
     var deviceName: String
@@ -54,13 +154,9 @@ class AppPrefs(context: Context) {
         }
 
     var loungeScreenId: String?
-        get() = prefs.getString(KEY_LOUNGE_SCREEN_ID, null)?.takeIf { it.isNotBlank() }
+        get() = SecretStore.getSecret(prefs, KEY_LOUNGE_SCREEN_ID)
         set(value) {
-            if (value.isNullOrBlank()) {
-                prefs.edit().remove(KEY_LOUNGE_SCREEN_ID).apply()
-            } else {
-                prefs.edit().putString(KEY_LOUNGE_SCREEN_ID, value.trim()).apply()
-            }
+            SecretStore.putSecret(prefs, KEY_LOUNGE_SCREEN_ID, value?.trim())
         }
 
     var maxHeight: Int
@@ -84,22 +180,41 @@ class AppPrefs(context: Context) {
             prefs.edit().putString(KEY_TWITCH_SHA256, value.trim()).apply()
         }
 
+    @Synchronized
     fun getFavoriteChannels(): List<String> {
         val raw = prefs.getString(KEY_FAVORITES, "") ?: ""
-        return raw.split(',')
-            .map { it.trim().lowercase() }
-            .filter { it.isNotBlank() }
+        if (raw.isBlank()) return emptyList()
+        val parsed = if (raw.trimStart().startsWith("[")) {
+            runCatching { json.decodeFromString<List<String>>(raw) }.getOrDefault(emptyList())
+        } else {
+            // Migrate legacy comma-delimited favorites
+            val migrated = raw.split(',')
+                .map { it.trim().lowercase().removePrefix("@") }
+                .filter { ServerSecurity.isValidTwitchChannel(it) }
+                .distinct()
+                .take(MAX_FAVORITES)
+            saveFavorites(migrated)
+            return migrated
+        }
+        return parsed
+            .map { it.trim().lowercase().removePrefix("@") }
+            .filter { ServerSecurity.isValidTwitchChannel(it) }
             .distinct()
+            .take(MAX_FAVORITES)
     }
 
+    @Synchronized
     fun addFavoriteChannel(channel: String): List<String> {
         val clean = channel.trim().lowercase().removePrefix("@")
-        if (clean.isBlank()) return getFavoriteChannels()
-        val updated = (getFavoriteChannels() + clean).distinct()
+        if (!ServerSecurity.isValidTwitchChannel(clean)) return getFavoriteChannels()
+        val current = getFavoriteChannels()
+        if (clean in current || current.size >= MAX_FAVORITES) return current
+        val updated = (current + clean).distinct()
         saveFavorites(updated)
         return updated
     }
 
+    @Synchronized
     fun removeFavoriteChannel(channel: String): List<String> {
         val clean = channel.trim().lowercase().removePrefix("@")
         val updated = getFavoriteChannels().filterNot { it == clean }
@@ -108,7 +223,7 @@ class AppPrefs(context: Context) {
     }
 
     private fun saveFavorites(list: List<String>) {
-        prefs.edit().putString(KEY_FAVORITES, list.joinToString(",")).apply()
+        prefs.edit().putString(KEY_FAVORITES, json.encodeToString(list)).apply()
     }
 
     companion object {
@@ -116,9 +231,15 @@ class AppPrefs(context: Context) {
         const val DEFAULT_TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
         const val DEFAULT_TWITCH_SHA256 =
             "0828119ded1c13477966434e15800ff57ddacf13ba1911c129dc2200705b0712"
+        const val MAX_SESSION_TOKENS = 16
+        const val SESSION_TTL_MS = 30L * 86_400_000L
+        const val MAX_FAVORITES = 50
 
         private const val KEY_DEVICE_UUID = "device_uuid"
-        private const val KEY_AUTH_TOKEN = "auth_token"
+        private const val KEY_LEGACY_AUTH_TOKEN = "auth_token"
+        private const val KEY_SESSION_TOKENS = "session_tokens_enc"
+        private const val KEY_TLS_PASSWORD = "tls_keystore_password_enc"
+        private const val KEY_DIAL_ENABLED = "dial_enabled"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LOUNGE_SCREEN_ID = "lounge_screen_id"
         private const val KEY_MAX_HEIGHT = "max_height"

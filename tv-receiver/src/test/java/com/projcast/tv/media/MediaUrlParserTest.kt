@@ -49,15 +49,17 @@ class MediaUrlParserTest {
     }
 
     @Test
-    fun `parses direct HLS and MP4 URLs`() {
+    fun `parses direct HTTPS HLS and MP4 URLs and rejects HTTP or userInfo URLs`() {
         assertEquals(
             ParsedMediaTarget.DirectUrl("https://example.com/live/stream.m3u8", isHls = true),
             MediaUrlParser.parse("https://example.com/live/stream.m3u8")
         )
         assertEquals(
-            ParsedMediaTarget.DirectUrl("http://10.0.0.5/video.mp4", isHls = false),
-            MediaUrlParser.parse("http://10.0.0.5/video.mp4")
+            ParsedMediaTarget.DirectUrl("https://cdn.example.com/video.mp4", isHls = false),
+            MediaUrlParser.parse("https://cdn.example.com/video.mp4")
         )
+        assertNull(MediaUrlParser.parse("http://10.0.0.5/video.mp4"))
+        assertNull(MediaUrlParser.parse("https://youtube.com@evil.example/video.mp4"))
         assertNull(MediaUrlParser.parse("   "))
     }
 

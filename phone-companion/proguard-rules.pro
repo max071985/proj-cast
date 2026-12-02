@@ -1,8 +1,8 @@
 # ProjCast Phone Companion R8 / ProGuard Rules
 -keepattributes Signature,InnerClasses,EnclosingMethod
--keep class com.projcast.phone.data.** { *; }
 
 # Kotlinx Serialization
+-keep @kotlinx.serialization.Serializable class com.projcast.phone.** { *; }
 -keepclassmembers class com.projcast.phone.** {
     *** Companion;
 }

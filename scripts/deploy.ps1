@@ -4,10 +4,13 @@ param(
     [string]$AdbIp,
     [string]$OtaIp,
     [string]$OtaToken = $env:PROJCAST_OTA_TOKEN,
+    [string]$CertPin = $env:PROJCAST_CERT_PIN,
     [string]$ProjectorUuid = $env:PROJCAST_DEVICE_UUID,
     [switch]$AutoAdb,
     [switch]$AutoOta,
-    [switch]$Release,
+    [switch]$DebugBuild,
+    [switch]$AllowUnpinnedOta,
+    [switch]$AllowUnpinnedAdb,
     [switch]$SkipBuild
 )
 
@@ -103,7 +106,10 @@ function Resolve-AdbExecutable {
 }
 
 function Resolve-ProjectorIpBySsdp {
-    param([string]$ExpectedUuid)
+    param(
+        [string]$ExpectedUuid,
+        [string]$SpkiPin
+    )
 
     $msearch = @(
         "M-SEARCH * HTTP/1.1",
@@ -147,10 +153,18 @@ function Resolve-ProjectorIpBySsdp {
                     if (($server -like "*ProjCast*") -or ($port -eq 8080)) {
                         if ($seenIps.Add($ip)) {
                             try {
-                                $health = Invoke-RestMethod -Uri "http://${ip}:8080/api/health" -TimeoutSec 2
-                                if ($health.service -eq "projcast") {
-                                    if (-not $ExpectedUuid -or $health.deviceUuid -eq $ExpectedUuid) {
-                                        return $ip
+                                $curlArgs = @("-sS", "--max-time", "2", "-k")
+                                if ($SpkiPin) {
+                                    $curlArgs += @("--pinnedpubkey", $SpkiPin)
+                                }
+                                $curlArgs += "https://${ip}:8443/api/health"
+                                $healthRaw = & curl.exe @curlArgs 2>$null
+                                if ($LASTEXITCODE -eq 0 -and $healthRaw) {
+                                    $health = $healthRaw | ConvertFrom-Json
+                                    if ($health.service -eq "projcast") {
+                                        if (-not $ExpectedUuid -or $health.deviceUuid -eq $ExpectedUuid) {
+                                            return $ip
+                                        }
                                     }
                                 }
                             } catch {
@@ -171,16 +185,41 @@ function Resolve-ProjectorIpBySsdp {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $localProps = Read-LocalProperties -RepoRoot $repoRoot
-$gradleTask = if ($Release) { ":tv-receiver:assembleRelease" } else { ":tv-receiver:assembleDebug" }
-$apkRelPath = if ($Release) {
-    "tv-receiver\build\outputs\apk\release\tv-receiver-release.apk"
-} else {
+$localCfgPath = Join-Path $PSScriptRoot "deploy.local.psd1"
+if (Test-Path $localCfgPath) {
+    $localCfg = Import-PowerShellDataFile -Path $localCfgPath
+    if (-not $OtaToken -and $localCfg.ContainsKey("OtaToken")) {
+        $OtaToken = [string]$localCfg["OtaToken"]
+    }
+    if (-not $CertPin -and $localCfg.ContainsKey("CertPin")) {
+        $CertPin = [string]$localCfg["CertPin"]
+    }
+}
+
+$gradleTask = if ($DebugBuild) { ":tv-receiver:assembleDebug" } else { ":tv-receiver:assembleRelease" }
+$apkRelPath = if ($DebugBuild) {
     "tv-receiver\build\outputs\apk\debug\tv-receiver-debug.apk"
+} else {
+    "tv-receiver\build\outputs\apk\release\tv-receiver-release.apk"
 }
 $apkPath = Join-Path $repoRoot $apkRelPath
 
+if ($CertPin -and $CertPin -notmatch '^sha256//[A-Za-z0-9+/=]{43,44}$') {
+    throw "Invalid -CertPin format. Expected 'sha256//<base64-sha256>'."
+}
+
+if ($DebugBuild) {
+    Write-Warning "Building DEBUG APK (android:debuggable=true). Use release builds for production deployment."
+}
+
 if ($AutoAdb -and -not $AdbIp) {
-    $AdbIp = Resolve-ProjectorIpBySsdp -ExpectedUuid $ProjectorUuid
+    if (-not $CertPin -and -not $AllowUnpinnedAdb) {
+        throw "TLS SPKI pin (-CertPin 'sha256//...') is required for -AutoAdb discovery. Pass -CertPin, -AdbIp <ip>, or -AllowUnpinnedAdb explicitly."
+    }
+    if (-not $CertPin) {
+        Write-Warning "Discovering ADB target via SSDP without TLS certificate pinning (-AllowUnpinnedAdb)."
+    }
+    $AdbIp = Resolve-ProjectorIpBySsdp -ExpectedUuid $ProjectorUuid -SpkiPin $CertPin
     if (-not $AdbIp) {
         throw "Could not discover ProjCast projector via SSDP on the local network."
     }
@@ -188,7 +227,7 @@ if ($AutoAdb -and -not $AdbIp) {
 }
 
 if ($AutoOta -and -not $OtaIp) {
-    $OtaIp = Resolve-ProjectorIpBySsdp -ExpectedUuid $ProjectorUuid
+    $OtaIp = Resolve-ProjectorIpBySsdp -ExpectedUuid $ProjectorUuid -SpkiPin $CertPin
     if (-not $OtaIp) {
         throw "Could not discover ProjCast projector via SSDP on the local network."
     }
@@ -218,21 +257,33 @@ if (-not (Test-Path $apkPath)) {
 
 if ($OtaIp) {
     if (-not $OtaToken) {
-        $localCfgPath = Join-Path $PSScriptRoot "deploy.local.psd1"
-        if (Test-Path $localCfgPath) {
-            $localCfg = Import-PowerShellDataFile -Path $localCfgPath
-            if ($localCfg.ContainsKey("OtaToken")) {
-                $OtaToken = [string]$localCfg["OtaToken"]
-            }
-        }
+        throw "One-time OTA code is required. Press 'Allow Updates' on the projector remote and pass -OtaToken <code-from-screen> or set `$env:PROJCAST_OTA_TOKEN."
     }
-    if (-not $OtaToken) {
-        throw "OTA authentication token is required. Pass -OtaToken <token>, set `$env:PROJCAST_OTA_TOKEN, or define OtaToken in scripts\deploy.local.psd1, and press 'Allow Updates' on the projector remote."
+    if ($OtaToken -notmatch '^[A-Za-z0-9-]{8,64}$') {
+        throw "Invalid -OtaToken format."
+    }
+    if (-not $CertPin -and -not $AllowUnpinnedOta) {
+        throw "TLS SPKI pin (-CertPin 'sha256//...') is required for OTA upload. Read 'SPKI Pin' on the projector's armed OTA screen, or pass -AllowUnpinnedOta explicitly."
     }
 
-    $otaUrl = "http://${OtaIp}:8080/update"
-    Write-Host "Pushing APK over LAN OTA to $otaUrl..." -ForegroundColor Cyan
-    $resp = & curl.exe --fail-with-body -sS --max-time 30 -X POST -H "Expect:" -H "Authorization: Bearer $OtaToken" -H "Content-Type: application/vnd.android.package-archive" --data-binary "@$apkPath" $otaUrl
+    $otaUrl = "https://${OtaIp}:8443/update"
+    Write-Host "Pushing APK over pinned HTTPS OTA to $otaUrl..." -ForegroundColor Cyan
+
+    $curlConfig = @(
+        "header = `"X-ProjCast-OTA-Token: $OtaToken`"",
+        "header = `"Expect:`"",
+        "header = `"Content-Type: application/vnd.android.package-archive`""
+    ) -join "`n"
+
+    $curlArgs = @("--fail-with-body", "-sS", "--max-time", "30", "-k")
+    if ($CertPin) {
+        $curlArgs += @("--pinnedpubkey", $CertPin)
+    } else {
+        Write-Warning "Uploading OTA without TLS certificate pinning (-AllowUnpinnedOta)."
+    }
+    $curlArgs += @("-X", "POST", "--config", "-", "--data-binary", "@$apkPath", $otaUrl)
+
+    $resp = $curlConfig | & curl.exe @curlArgs
     if ($LASTEXITCODE -ne 0) {
         throw "OTA upload failed with exit code ${LASTEXITCODE}: $resp"
     }
@@ -276,7 +327,7 @@ if (-not $UsbDrive -and -not $AdbIp -and -not $OtaIp) {
     Write-Host "APK ready: $apkPath" -ForegroundColor Green
     Write-Host "Usage:" -ForegroundColor Gray
     Write-Host "  .\scripts\deploy.ps1 -AutoAdb" -ForegroundColor Gray
-    Write-Host "  .\scripts\deploy.ps1 -AutoOta -OtaToken <token>" -ForegroundColor Gray
-    Write-Host "  .\scripts\deploy.ps1 -AutoAdb -Release" -ForegroundColor Gray
+    Write-Host "  .\scripts\deploy.ps1 -AutoOta -OtaToken <code-from-tv> -CertPin 'sha256//...'" -ForegroundColor Gray
+    Write-Host "  .\scripts\deploy.ps1 -AutoAdb -DebugBuild" -ForegroundColor Gray
     Write-Host "  .\scripts\deploy.ps1 -UsbDrive E:" -ForegroundColor Gray
 }

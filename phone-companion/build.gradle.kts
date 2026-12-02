@@ -25,7 +25,7 @@ android {
 
     defaultConfig {
         applicationId = "com.projcast.phone"
-        minSdk = 26
+        minSdk = 28
         targetSdk = 35
         versionCode = 1
         versionName = "0.1.0"
@@ -88,4 +88,15 @@ dependencies {
     implementation(libs.okhttp)
 
     testImplementation(libs.junit)
+}
+
+gradle.taskGraph.whenReady {
+    val hasReleaseTask = allTasks.any { task ->
+        task.project == project && task.name.contains("Release", ignoreCase = false)
+    }
+    if (hasReleaseTask && android.signingConfigs.findByName("release") == null) {
+        throw org.gradle.api.GradleException(
+            "Release signing is not configured. Create keystore.properties or set PROJCAST_KEYSTORE_* environment variables."
+        )
+    }
 }

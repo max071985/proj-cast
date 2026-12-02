@@ -2,6 +2,7 @@ package com.projcast.tv.discovery
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import com.projcast.tv.diag.ActiveLanInterface
 import com.projcast.tv.diag.HardwareProbe
 import com.projcast.tv.diag.SsdpStats
 import kotlinx.coroutines.CoroutineScope
@@ -24,7 +25,8 @@ class SsdpDialResponder(
     context: Context,
     private val deviceUuidProvider: () -> String,
     private val httpPort: Int = 8080,
-    private val ipv4Provider: () -> String? = { HardwareProbe.collectNetwork().ipv4Address }
+    private val activeInterfacesProvider: () -> List<ActiveLanInterface> = { HardwareProbe.collectLanInterfaces() },
+    private val dialEnabledProvider: () -> Boolean = { true }
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -38,8 +40,10 @@ class SsdpDialResponder(
 
     private val globalReplyTimestamps = ArrayDeque<Long>()
     private val perIpReplyTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
+    private val ipInsertionOrder = ArrayDeque<String>()
 
     fun start() {
+        if (!dialEnabledProvider()) return
         if (job?.isActive == true) return
         job = scope.launch {
             val wifiManager = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -62,21 +66,29 @@ class SsdpDialResponder(
                 _stats.update { it.copy(socketBound = true, error = null) }
 
                 val buf = ByteArray(4096)
+                var pendingPackets = 0L
+                var pendingDialSearches = 0L
+                var lastNonReplyStatsMs = 0L
                 while (isActive) {
                     val packet = DatagramPacket(buf, buf.size)
                     socket.receive(packet)
                     val addr = packet.address
                     val senderIp = addr?.hostAddress ?: "unknown"
                     val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
-                    val st = HardwareProbe.parseSsdpSearchTarget(text)
+                    val st = HardwareProbe.parseSsdpSearchTarget(text)?.take(128)
                     val isDial = st?.contains("dial", ignoreCase = true) == true
                     var sentReply = false
 
-                    if (DialXmlBuilder.shouldRespondToSearchTarget(st) &&
+                    val interfaces = activeInterfacesProvider()
+                    if (dialEnabledProvider() &&
+                        DialXmlBuilder.shouldRespondToSearchTarget(st) &&
                         isValidSsdpSender(addr, packet.port) &&
+                        HardwareProbe.isLocalSubnetOrLoopback(senderIp, interfaces) &&
                         allowRateLimitedReply(senderIp)
                     ) {
-                        val localIp = ipv4Provider()
+                        val localIp = HardwareProbe.selectBestLanIpv4(
+                            interfaces.map { it.name to it.ipv4Address }
+                        )
                         if (!localIp.isNullOrBlank() && addr != null) {
                             val payload = DialXmlBuilder
                                 .buildSsdpResponse(localIp, httpPort, deviceUuidProvider())
@@ -88,14 +100,24 @@ class SsdpDialResponder(
                         }
                     }
 
-                    _stats.update { current ->
-                        current.copy(
-                            totalPackets = current.totalPackets + 1,
-                            dialSearchCount = current.dialSearchCount + if (isDial) 1 else 0,
-                            responsesSent = current.responsesSent + if (sentReply) 1 else 0,
-                            lastSenderIp = addr?.hostAddress,
-                            lastSearchTarget = st ?: current.lastSearchTarget
-                        )
+                    pendingPackets++
+                    if (isDial) pendingDialSearches++
+                    val nowMs = System.currentTimeMillis()
+                    if (sentReply || nowMs - lastNonReplyStatsMs >= 1_000L) {
+                        val flushPackets = pendingPackets
+                        val flushDial = pendingDialSearches
+                        pendingPackets = 0L
+                        pendingDialSearches = 0L
+                        lastNonReplyStatsMs = nowMs
+                        _stats.update { current ->
+                            current.copy(
+                                totalPackets = current.totalPackets + flushPackets,
+                                dialSearchCount = current.dialSearchCount + flushDial,
+                                responsesSent = current.responsesSent + if (sentReply) 1 else 0,
+                                lastSenderIp = addr?.hostAddress,
+                                lastSearchTarget = st ?: current.lastSearchTarget
+                            )
+                        }
                     }
                 }
             } catch (t: Throwable) {
@@ -119,6 +141,27 @@ class SsdpDialResponder(
         }
         if (globalReplyTimestamps.size >= 10) return false
 
+        // Prune expired per-IP entries and enforce map cardinality cap
+        val it = perIpReplyTimestamps.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            val q = entry.value
+            while (q.isNotEmpty() && nowMs - q.first() >= windowMs) {
+                q.removeFirst()
+            }
+            if (q.isEmpty()) {
+                it.remove()
+                ipInsertionOrder.remove(entry.key)
+            }
+        }
+        if (!perIpReplyTimestamps.containsKey(senderIp)) {
+            while (perIpReplyTimestamps.size >= MAX_TRACKED_IPS && ipInsertionOrder.isNotEmpty()) {
+                val oldest = ipInsertionOrder.removeFirst()
+                perIpReplyTimestamps.remove(oldest)
+            }
+            ipInsertionOrder.addLast(senderIp)
+        }
+
         val ipQueue = perIpReplyTimestamps.getOrPut(senderIp) { ArrayDeque() }
         while (ipQueue.isNotEmpty() && nowMs - ipQueue.first() >= windowMs) {
             ipQueue.removeFirst()
@@ -133,7 +176,9 @@ class SsdpDialResponder(
     fun rebind() {
         stop()
         _stats.update { it.copy(rebindCount = it.rebindCount + 1) }
-        start()
+        if (dialEnabledProvider()) {
+            start()
+        }
     }
 
     fun stop() {
@@ -151,6 +196,8 @@ class SsdpDialResponder(
     }
 
     companion object {
+        private const val MAX_TRACKED_IPS = 512
+
         fun isValidSsdpSender(address: InetAddress?, port: Int): Boolean {
             if (address == null) return false
             if (port < 1024 || port == 1900) return false

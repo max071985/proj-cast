@@ -1,13 +1,8 @@
 # ProjCast R8 / ProGuard Rules
 -keepattributes Signature,InnerClasses,EnclosingMethod
--keep class com.projcast.tv.diag.** { *; }
--keep class com.projcast.tv.player.** { *; }
--keep class com.projcast.tv.media.** { *; }
--keep class com.projcast.tv.discovery.** { *; }
--keep class com.projcast.tv.youtube.** { *; }
--keep class com.projcast.tv.service.** { *; }
 
 # Kotlinx Serialization
+-keep @kotlinx.serialization.Serializable class com.projcast.tv.** { *; }
 -keepclassmembers class com.projcast.tv.** {
     *** Companion;
 }
@@ -24,6 +19,7 @@
 -dontwarn jdk.dynalink.**
 
 -dontwarn io.ktor.**
+-dontwarn io.netty.**
 -dontwarn kotlinx.atomicfu.**
 -dontwarn org.slf4j.**
 -dontwarn org.jsoup.**

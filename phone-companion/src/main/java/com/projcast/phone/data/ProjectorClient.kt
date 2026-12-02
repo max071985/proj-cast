@@ -35,6 +35,7 @@ class ProjectorClient(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val twitchChannelRegex = Regex("^[a-z0-9_]{2,25}$")
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -44,14 +45,25 @@ class ProjectorClient(context: Context) {
         .followSslRedirects(false)
         .build()
 
+    @Volatile
+    private var cachedPinnedFingerprint: String? = null
+
+    @Volatile
+    private var cachedPinnedClient: OkHttpClient? = null
+
     private val _projectorIp = MutableStateFlow(prefs.projectorIp)
     val projectorIp: StateFlow<String?> = _projectorIp.asStateFlow()
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus.SEARCHING)
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
-    private val _pairingRequired = MutableStateFlow(prefs.authToken.isNullOrBlank())
+    private val _pairingRequired = MutableStateFlow(
+        prefs.authToken.isNullOrBlank() || prefs.certFingerprint.isNullOrBlank()
+    )
     val pairingRequired: StateFlow<Boolean> = _pairingRequired.asStateFlow()
+
+    private val _pendingCertFingerprint = MutableStateFlow(prefs.certFingerprint)
+    val pendingCertFingerprint: StateFlow<String?> = _pendingCertFingerprint.asStateFlow()
 
     private val _pendingShareTarget = MutableStateFlow<String?>(null)
     val pendingShareTarget: StateFlow<String?> = _pendingShareTarget.asStateFlow()
@@ -73,25 +85,37 @@ class ProjectorClient(context: Context) {
     private var reconnectJob: Job? = null
     private var pendingCastTarget: String? = null
 
+    private fun getPinnedClient(): OkHttpClient? {
+        val fp = prefs.certFingerprint?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        val existing = cachedPinnedClient
+        if (existing != null && cachedPinnedFingerprint == fp) {
+            return existing
+        }
+        val created = ProjectorTls.createPinnedClient(httpClient, fp)
+        cachedPinnedFingerprint = fp
+        cachedPinnedClient = created
+        return created
+    }
+
     private fun buildApiUrl(ip: String, vararg segments: String): HttpUrl? {
         val cleanIp = ip.trim()
         if (!ProjectorDiscovery.isValidLanIpv4(cleanIp)) return null
         val builder = HttpUrl.Builder()
-            .scheme("http")
+            .scheme("https")
             .host(cleanIp)
-            .port(8080)
+            .port(HTTPS_PORT)
         for (seg in segments) {
             builder.addPathSegment(seg)
         }
         return builder.build()
     }
 
-    private fun authorizedRequest(url: HttpUrl): Request.Builder {
-        val builder = Request.Builder().url(url)
-        prefs.authToken?.let { token ->
-            builder.header("Authorization", "Bearer $token")
-        }
-        return builder
+    private fun authorizedRequest(url: HttpUrl): Request.Builder? {
+        val token = prefs.authToken?.takeIf { it.isNotBlank() } ?: return null
+        if (prefs.certFingerprint.isNullOrBlank()) return null
+        return Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $token")
     }
 
     private fun handleUnauthorized() {
@@ -123,14 +147,24 @@ class ProjectorClient(context: Context) {
         discoveryJob?.cancel()
         discoveryJob = scope.launch {
             _connectionStatus.value = ConnectionStatus.SEARCHING
-            val foundIp = ProjectorDiscovery.discoverProjectorIp(
+            val pinnedFp = prefs.certFingerprint
+            val discovered = ProjectorDiscovery.discoverProjector(
                 context = appContext,
                 lastKnownIp = prefs.projectorIp,
                 httpClient = httpClient,
-                expectedUuid = prefs.projectorUuid
+                expectedUuid = prefs.projectorUuid,
+                pinnedCertSha256Hex = pinnedFp
             )
-            if (foundIp != null) {
-                connectToIp(foundIp)
+            if (discovered != null) {
+                if (pinnedFp.isNullOrBlank() || prefs.authToken.isNullOrBlank()) {
+                    prefs.projectorIp = discovered.ip
+                    _projectorIp.value = discovered.ip
+                    _pendingCertFingerprint.value = discovered.certFingerprint
+                    _pairingRequired.value = true
+                    _connectionStatus.value = ConnectionStatus.OFFLINE
+                } else {
+                    connectToIp(discovered.ip)
+                }
             } else {
                 _connectionStatus.value = ConnectionStatus.OFFLINE
             }
@@ -146,44 +180,126 @@ class ProjectorClient(context: Context) {
         discoveryJob?.cancel()
         scope.launch {
             _connectionStatus.value = ConnectionStatus.SEARCHING
-            val alive = ProjectorDiscovery.isProjCastAlive(clean, httpClient)
-            if (alive) {
-                if (prefs.projectorIp != clean) {
-                    prefs.projectorUuid = null
+            val existingFp = prefs.certFingerprint
+            if (!existingFp.isNullOrBlank() && !prefs.authToken.isNullOrBlank()) {
+                val pinnedMatch = ProjectorDiscovery.probeCandidate(
+                    ip = clean,
+                    client = httpClient,
+                    expectedUuid = prefs.projectorUuid,
+                    pinnedCertSha256Hex = existingFp
+                )
+                if (pinnedMatch != null) {
+                    connectToIp(clean)
+                    _snackbarMessage.tryEmit("Connected to $clean")
+                    return@launch
                 }
-                connectToIp(clean)
-                _snackbarMessage.tryEmit("Connected to $clean")
+                val mismatchedHost = ProjectorTls.probeUnpairedHealth(clean, httpClient)
+                _connectionStatus.value = ConnectionStatus.OFFLINE
+                _snackbarMessage.tryEmit(
+                    if (mismatchedHost != null) {
+                        "TLS certificate mismatch at $clean — tap Unpair first if projector was reset"
+                    } else {
+                        "Could not reach paired projector at $clean:$HTTPS_PORT"
+                    }
+                )
+                return@launch
+            }
+
+            val unpaired = ProjectorDiscovery.probeCandidate(clean, httpClient)
+            if (unpaired != null) {
+                prefs.projectorIp = clean
+                _projectorIp.value = clean
+                _pendingCertFingerprint.value = unpaired.certFingerprint
+                _pairingRequired.value = true
+                _connectionStatus.value = ConnectionStatus.OFFLINE
+                _snackbarMessage.tryEmit("Found projector at $clean — enter PIN to pair")
             } else {
                 _connectionStatus.value = ConnectionStatus.OFFLINE
-                _snackbarMessage.tryEmit("Could not reach ProjCast at $clean:8080")
+                _snackbarMessage.tryEmit("Could not reach ProjCast at $clean:$HTTPS_PORT")
             }
         }
     }
 
     fun pairWithPin(pin: String) {
         val ip = _projectorIp.value
-        val cleanPin = pin.filter { it.isDigit() }
-        if (ip.isNullOrBlank() || cleanPin.length != 6) {
-            _snackbarMessage.tryEmit("Enter the 6-digit PIN from the projector")
+        val cleanCode = pin.filter { it.isLetterOrDigit() }.uppercase()
+        if (ip.isNullOrBlank() || cleanCode.length != 8) {
+            _snackbarMessage.tryEmit("Enter the 8-character pairing code from the projector")
             return
         }
-        val url = buildApiUrl(ip, "api", "pair") ?: return
+        val challengeUrl = buildApiUrl(ip, "api", "pair", "challenge") ?: return
+        val pairUrl = buildApiUrl(ip, "api", "pair") ?: return
         scope.launch {
-            val body = json.encodeToString(PairRequest(cleanPin)).toRequestBody(jsonMediaType)
-            val req = Request.Builder().url(url).post(body).build()
+            val pendingFp = _pendingCertFingerprint.value
+                ?: ProjectorDiscovery.probeCandidate(ip, httpClient)?.certFingerprint
+            if (pendingFp.isNullOrBlank()) {
+                _snackbarMessage.tryEmit("Could not verify projector TLS certificate")
+                return@launch
+            }
+            _pendingCertFingerprint.value = pendingFp
+
+            val pinned = ProjectorTls.createPinnedClient(httpClient, pendingFp)
             runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                val challengeReq = Request.Builder().url(challengeUrl).get().build()
+                val challenge = pinned.newCall(challengeReq).execute().use { chResp ->
+                    when {
+                        chResp.isSuccessful -> json.decodeFromString<PairChallengeResponse>(chResp.body?.string().orEmpty())
+                        chResp.code == 403 -> {
+                            _snackbarMessage.tryEmit("Open the ProjCast standby screen on the projector to pair")
+                            return@launch
+                        }
+                        chResp.code == 429 -> {
+                            _snackbarMessage.tryEmit("Too many pairing attempts. Wait 60s.")
+                            return@launch
+                        }
+                        else -> {
+                            _snackbarMessage.tryEmit("Pairing challenge failed (HTTP ${chResp.code})")
+                            return@launch
+                        }
+                    }
+                }
+                if (challenge.certFingerprint.isNotBlank() &&
+                    !ProjectorTls.constantTimeEquals(challenge.certFingerprint, pendingFp)
+                ) {
+                    _snackbarMessage.tryEmit("Certificate fingerprint mismatch")
+                    return@launch
+                }
+
+                val clientNonce = ProjectorTls.generateClientNonce()
+                val proof = ProjectorTls.computePairingProof(
+                    code = cleanCode,
+                    spkiSha256Hex = pendingFp,
+                    serverNonce = challenge.nonce,
+                    clientNonce = clientNonce
+                )
+                val body = json.encodeToString(
+                    PairRequest(
+                        nonce = challenge.nonce,
+                        clientNonce = clientNonce,
+                        proof = proof
+                    )
+                ).toRequestBody(jsonMediaType)
+                val req = Request.Builder().url(pairUrl).post(body).build()
+                pinned.newCall(req).execute().use { resp ->
                     when {
                         resp.isSuccessful -> {
                             val pair = json.decodeFromString<PairResponse>(resp.body?.string().orEmpty())
+                            if (pair.certFingerprint.isNotBlank() &&
+                                !ProjectorTls.constantTimeEquals(pair.certFingerprint, pendingFp)
+                            ) {
+                                _snackbarMessage.tryEmit("Certificate fingerprint mismatch")
+                                return@use
+                            }
+                            prefs.certFingerprint = pendingFp
                             prefs.authToken = pair.token
                             prefs.projectorUuid = pair.deviceUuid
                             _pairingRequired.value = false
                             _snackbarMessage.tryEmit("Paired with projector")
                             connectToIp(ip)
                         }
-                        resp.code == 429 -> _snackbarMessage.tryEmit("Too many PIN attempts. Wait 60s.")
-                        else -> _snackbarMessage.tryEmit("Invalid pairing PIN")
+                        resp.code == 403 -> _snackbarMessage.tryEmit("Open the ProjCast standby screen on the projector to pair")
+                        resp.code == 429 -> _snackbarMessage.tryEmit("Too many pairing attempts. Wait 60s.")
+                        else -> _snackbarMessage.tryEmit("Invalid pairing code")
                     }
                 }
             }.onFailure {
@@ -195,6 +311,10 @@ class ProjectorClient(context: Context) {
     fun unpair() {
         prefs.authToken = null
         prefs.projectorUuid = null
+        prefs.certFingerprint = null
+        cachedPinnedClient = null
+        cachedPinnedFingerprint = null
+        _pendingCertFingerprint.value = null
         handleUnauthorized()
         _snackbarMessage.tryEmit("Unpaired from projector")
     }
@@ -225,12 +345,19 @@ class ProjectorClient(context: Context) {
             _snackbarMessage.tryEmit("Projector not connected")
             return
         }
+        val pinned = getPinnedClient()
         val url = buildApiUrl(ip, "api", "play") ?: return
+        val reqBuilder = authorizedRequest(url)
+        if (pinned == null || reqBuilder == null) {
+            handleUnauthorized()
+            _snackbarMessage.tryEmit("Pairing required")
+            return
+        }
         scope.launch {
             val payload = json.encodeToString(PlayRequest(clean)).toRequestBody(jsonMediaType)
-            val req = authorizedRequest(url).post(payload).build()
+            val req = reqBuilder.post(payload).build()
             runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                pinned.newCall(req).execute().use { resp ->
                     if (resp.code == 401) {
                         handleUnauthorized()
                         _snackbarMessage.tryEmit("Pairing required")
@@ -255,11 +382,13 @@ class ProjectorClient(context: Context) {
             if (ws.send(msg)) return
         }
         val ip = _projectorIp.value ?: return
+        val pinned = getPinnedClient() ?: return
         val url = buildApiUrl(ip, "api", "control") ?: return
+        val reqBuilder = authorizedRequest(url) ?: return
         scope.launch {
-            val req = authorizedRequest(url).post(msg.toRequestBody(jsonMediaType)).build()
+            val req = reqBuilder.post(msg.toRequestBody(jsonMediaType)).build()
             runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                pinned.newCall(req).execute().use { resp ->
                     if (resp.code == 401) handleUnauthorized()
                 }
             }
@@ -276,11 +405,13 @@ class ProjectorClient(context: Context) {
 
     fun refreshFavorites() {
         val ip = _projectorIp.value ?: return
+        val pinned = getPinnedClient() ?: return
         val url = buildApiUrl(ip, "api", "favorites") ?: return
+        val reqBuilder = authorizedRequest(url) ?: return
         scope.launch {
-            val req = authorizedRequest(url).get().build()
+            val req = reqBuilder.get().build()
             runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                pinned.newCall(req).execute().use { resp ->
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
@@ -294,14 +425,19 @@ class ProjectorClient(context: Context) {
 
     fun addFavorite(channel: String) {
         val clean = channel.trim().removePrefix("@").lowercase()
+        if (!twitchChannelRegex.matches(clean)) {
+            _snackbarMessage.tryEmit("Enter a valid Twitch channel name (2-25 letters/digits/_)")
+            return
+        }
         val ip = _projectorIp.value ?: return
-        if (clean.isBlank()) return
+        val pinned = getPinnedClient() ?: return
         val url = buildApiUrl(ip, "api", "favorites") ?: return
+        val reqBuilder = authorizedRequest(url) ?: return
         scope.launch {
             val payload = json.encodeToString(FavoriteRequest(clean)).toRequestBody(jsonMediaType)
-            val req = authorizedRequest(url).post(payload).build()
+            val req = reqBuilder.post(payload).build()
             runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                pinned.newCall(req).execute().use { resp ->
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
@@ -315,11 +451,13 @@ class ProjectorClient(context: Context) {
 
     fun removeFavorite(channel: String) {
         val ip = _projectorIp.value ?: return
+        val pinned = getPinnedClient() ?: return
         val url = buildApiUrl(ip, "api", "favorites", channel) ?: return
+        val reqBuilder = authorizedRequest(url) ?: return
         scope.launch {
-            val req = authorizedRequest(url).delete().build()
+            val req = reqBuilder.delete().build()
             runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                pinned.newCall(req).execute().use { resp ->
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
@@ -332,11 +470,13 @@ class ProjectorClient(context: Context) {
 
     fun loadConfig() {
         val ip = _projectorIp.value ?: return
+        val pinned = getPinnedClient() ?: return
         val url = buildApiUrl(ip, "api", "config") ?: return
+        val reqBuilder = authorizedRequest(url) ?: return
         scope.launch {
-            val req = authorizedRequest(url).get().build()
+            val req = reqBuilder.get().build()
             runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                pinned.newCall(req).execute().use { resp ->
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
@@ -349,13 +489,15 @@ class ProjectorClient(context: Context) {
 
     fun saveConfig(payload: ConfigPayload) {
         val ip = _projectorIp.value ?: return
+        val pinned = getPinnedClient() ?: return
         val url = buildApiUrl(ip, "api", "config") ?: return
+        val reqBuilder = authorizedRequest(url) ?: return
         scope.launch {
-            val req = authorizedRequest(url)
+            val req = reqBuilder
                 .post(json.encodeToString(payload).toRequestBody(jsonMediaType))
                 .build()
             runCatching {
-                httpClient.newCall(req).execute().use { resp ->
+                pinned.newCall(req).execute().use { resp ->
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
@@ -371,7 +513,7 @@ class ProjectorClient(context: Context) {
         if (!ProjectorDiscovery.isValidLanIpv4(ip)) return@withContext
         prefs.projectorIp = ip
         _projectorIp.value = ip
-        if (prefs.authToken.isNullOrBlank()) {
+        if (prefs.authToken.isNullOrBlank() || prefs.certFingerprint.isNullOrBlank()) {
             _pairingRequired.value = true
             _connectionStatus.value = ConnectionStatus.OFFLINE
             return@withContext
@@ -389,7 +531,8 @@ class ProjectorClient(context: Context) {
     private fun openWebSocket(ip: String) {
         if (!ProjectorDiscovery.isValidLanIpv4(ip)) return
         val token = prefs.authToken
-        if (token.isNullOrBlank()) {
+        val pinned = getPinnedClient()
+        if (token.isNullOrBlank() || pinned == null) {
             _pairingRequired.value = true
             _connectionStatus.value = ConnectionStatus.OFFLINE
             return
@@ -397,10 +540,10 @@ class ProjectorClient(context: Context) {
         reconnectJob?.cancel()
         webSocket?.close(1000, "reconnect")
         val req = Request.Builder()
-            .url("ws://$ip:8080/ws/control")
+            .url("wss://$ip:$HTTPS_PORT/ws/control")
             .header("Authorization", "Bearer $token")
             .build()
-        webSocket = httpClient.newWebSocket(req, object : WebSocketListener() {
+        webSocket = pinned.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 _connectionStatus.value = ConnectionStatus.CONNECTED
                 _pairingRequired.value = false
@@ -441,7 +584,7 @@ class ProjectorClient(context: Context) {
         reconnectJob = scope.launch {
             delay(2500L)
             if (isActive && _projectorIp.value == ip && !_pairingRequired.value) {
-                if (ProjectorDiscovery.isProjCastAlive(ip, httpClient, prefs.projectorUuid)) {
+                if (ProjectorDiscovery.isProjCastAlive(ip, httpClient, prefs.projectorUuid, prefs.certFingerprint)) {
                     openWebSocket(ip)
                 }
             }
@@ -453,5 +596,9 @@ class ProjectorClient(context: Context) {
         reconnectJob?.cancel()
         webSocket?.close(1000, "app closed")
         scope.cancel()
+    }
+
+    companion object {
+        const val HTTPS_PORT = 8443
     }
 }

@@ -24,10 +24,10 @@ android {
 
     defaultConfig {
         applicationId = "com.projcast.tv"
-        minSdk = 26
-        targetSdk = 33
-        versionCode = 4
-        versionName = "0.4.0-hardened"
+        minSdk = 28
+        targetSdk = 35
+        versionCode = 5
+        versionName = "0.5.0-hardened"
     }
 
     signingConfigs {
@@ -78,7 +78,8 @@ android {
                 "META-INF/io.netty.versions.properties",
                 "META-INF/DEPENDENCIES",
                 "META-INF/LICENSE*",
-                "META-INF/NOTICE*"
+                "META-INF/NOTICE*",
+                "META-INF/{AL2.0,LGPL2.1}"
             )
         }
     }
@@ -93,8 +94,9 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
 
+    implementation(enforcedPlatform(libs.netty.bom))
     implementation(libs.ktor.server.core)
-    implementation(libs.ktor.server.cio)
+    implementation(libs.ktor.server.netty)
     implementation(libs.ktor.server.content.negotiation)
     implementation(libs.ktor.server.websockets)
     implementation(libs.ktor.serialization.kotlinx.json)
@@ -110,4 +112,15 @@ dependencies {
     implementation(libs.zxing.core)
 
     testImplementation(libs.junit)
+}
+
+gradle.taskGraph.whenReady {
+    val hasReleaseTask = allTasks.any { task ->
+        task.project == project && task.name.contains("Release", ignoreCase = false)
+    }
+    if (hasReleaseTask && android.signingConfigs.findByName("release") == null) {
+        throw org.gradle.api.GradleException(
+            "Release signing is not configured. Create keystore.properties or set PROJCAST_KEYSTORE_* environment variables."
+        )
+    }
 }

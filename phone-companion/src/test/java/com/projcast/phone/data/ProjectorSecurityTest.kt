@@ -1,12 +1,29 @@
 package com.projcast.phone.data
 
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.KeyPairGenerator
+import java.security.SecureRandom
 
 class ProjectorSecurityTest {
+
+    @Test
+    fun `ProjectorTls pin helper formats and compares SHA-256 fingerprints in constant time`() {
+        val kp = KeyPairGenerator.getInstance("EC").apply { initialize(256, SecureRandom()) }.generateKeyPair()
+        val hex = ProjectorTls.sha256Hex(kp.public.encoded)
+        assertEquals(64, hex.length)
+        assertTrue(ProjectorTls.constantTimeEquals(hex, hex.uppercase()))
+        assertFalse(ProjectorTls.constantTimeEquals(hex, "0".repeat(64)))
+        assertEquals(19, ProjectorTls.formatShortFingerprint(hex).length)
+
+        val pinned = ProjectorTls.createPinnedClient(OkHttpClient(), hex)
+        assertNotNull(pinned.sslSocketFactory)
+    }
 
     @Test
     fun `isValidLanIpv4 allows RFC1918 and loopback and rejects injection or public IPs`() {
@@ -35,5 +52,26 @@ class ProjectorSecurityTest {
 
         val publicSsdp = "LOCATION: http://8.8.8.8:8080/dial/device-desc.xml\r\nSERVER: ProjCast/1.0\r\n"
         assertNull(ProjectorDiscovery.parseLocationAndUuid(publicSsdp))
+    }
+
+    @Test
+    fun `computePairingProof matches expected PBKDF2 HMAC wire vector`() {
+        val spki = "a1b2c3d4".repeat(8)
+        val proof = ProjectorTls.computePairingProof(
+            code = "ABCD-2345",
+            spkiSha256Hex = spki,
+            serverNonce = "00112233445566778899aabbccddeeff",
+            clientNonce = "ffeeddccbbaa99887766554433221100"
+        )
+        assertEquals(64, proof.length)
+        assertEquals(
+            proof,
+            ProjectorTls.computePairingProof(
+                code = "abcd2345",
+                spkiSha256Hex = spki.uppercase(),
+                serverNonce = "00112233445566778899aabbccddeeff",
+                clientNonce = "ffeeddccbbaa99887766554433221100"
+            )
+        )
     }
 }

@@ -10,17 +10,19 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
 import io.ktor.server.application.install
-import io.ktor.server.cio.CIO
-import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
+import io.ktor.server.engine.connector
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.engine.sslConnector
+import io.ktor.server.netty.Netty
+import io.ktor.server.netty.NettyApplicationEngine
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.header
 import io.ktor.server.request.path
-import io.ktor.server.request.receive
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
@@ -40,6 +42,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -49,8 +54,10 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 @Serializable
 data class UpdateResponse(
@@ -64,18 +71,29 @@ data class HealthResponse(
     val service: String = "projcast",
     val deviceUuid: String,
     val pairingRequired: Boolean = true,
-    val otaArmed: Boolean = false
+    val otaArmed: Boolean = false,
+    val httpsPort: Int = 8443,
+    val certFingerprint: String = ""
+)
+
+@Serializable
+data class PairChallengeResponse(
+    val nonce: String,
+    val certFingerprint: String = ""
 )
 
 @Serializable
 data class PairRequest(
-    val pin: String
+    val nonce: String = "",
+    val clientNonce: String = "",
+    val proof: String = ""
 )
 
 @Serializable
 data class PairResponse(
     val token: String,
-    val deviceUuid: String
+    val deviceUuid: String,
+    val certFingerprint: String = ""
 )
 
 @Serializable
@@ -102,42 +120,122 @@ data class ConfigPayload(
     val twitchSha256Hash: String
 )
 
+data class OtaUiState(
+    val armed: Boolean = false,
+    val otaCode: String? = null,
+    val spkiPin: String? = null,
+    val remainingSeconds: Long = 0L
+)
+
 class ParityDiagServer(
     context: Context,
     private val playbackManager: PlaybackManager,
     private val ssdpResponder: SsdpDialResponder,
     private val loungeClient: LoungeSessionClient,
+    private val tlsKeyStore: LocalTlsKeyStore,
+    private val activeInterfacesProvider: () -> List<ActiveLanInterface> = { HardwareProbe.collectLanInterfaces() },
+    private val httpDialPort: Int = 8080,
+    private val httpsPort: Int = 8443,
+    private val requireVisibleStandbyForPairing: Boolean = true,
     private val onWakePlayerUi: () -> Unit = {},
     private val onUpdateReceived: (File) -> Unit = {}
 ) {
 
     private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { prettyPrint = true; encodeDefaults = true; ignoreUnknownKeys = true }
     private val compactJson = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
     val otaGate = OtaWindowGate()
     private val otaMutex = Mutex()
-    private val pairRateLimiter = PairRateLimiter()
+    private val pairRateLimiter = PairRateLimiter(
+        maxAttempts = 3,
+        windowMs = 60_000L,
+        maxGlobalFailures = 25,
+        globalWindowMs = 10 * 60_000L,
+        globalLockDurationMs = 60_000L
+    )
+    private val challengeRateLimiter = PairRateLimiter(maxAttempts = 10, windowMs = 60_000L)
+    private val authFailureLimiter = PairRateLimiter(maxAttempts = 30, windowMs = 60_000L)
+    private val wsPreAuthLimiter = PairRateLimiter(maxAttempts = 10, windowMs = 60_000L)
+    private val challengeStore = PairChallengeStore()
+    private val activeWebSockets = AtomicInteger(0)
+    private val pendingWebSockets = AtomicInteger(0)
+
+    private val _pairingPinFlow = MutableStateFlow(ServerSecurity.generatePairingPin())
+    val pairingPinFlow: StateFlow<String> = _pairingPinFlow.asStateFlow()
 
     @Volatile
-    var pairingPin: String = ServerSecurity.generatePairingPin()
-        private set
+    private var pairingPinCreatedAtMs: Long = System.currentTimeMillis()
 
-    private var httpServer: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
+    @Volatile
+    private var standbyPairingVisible: Boolean = false
 
-    fun armOtaWindow(): Long {
-        otaGate.arm()
-        return otaGate.remainingSeconds()
+    val pairingPin: String
+        get() = currentPairingPin()
+
+    private val _otaArmedState = MutableStateFlow(OtaUiState())
+    val otaArmedState: StateFlow<OtaUiState> = _otaArmedState.asStateFlow()
+
+    private var httpServer: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
+
+    fun currentTlsBundle(): LocalTlsKeyStore.TlsBundle {
+        return tlsKeyStore.getOrCreate(activeLanIp())
     }
 
+    fun armOtaWindow(): OtaUiState {
+        val code = otaGate.arm()
+        val tls = currentTlsBundle()
+        val state = OtaUiState(
+            armed = true,
+            otaCode = code,
+            spkiPin = tls.spkiSha256Base64,
+            remainingSeconds = otaGate.remainingSeconds()
+        )
+        _otaArmedState.value = state
+        return state
+    }
+
+    fun refreshOtaUiState() {
+        if (otaGate.isArmed()) {
+            val tls = currentTlsBundle()
+            _otaArmedState.value = OtaUiState(
+                armed = true,
+                otaCode = otaGate.currentCode(),
+                spkiPin = tls.spkiSha256Base64,
+                remainingSeconds = otaGate.remainingSeconds()
+            )
+        } else {
+            _otaArmedState.value = OtaUiState()
+        }
+    }
+
+    fun setStandbyPairingVisible(visible: Boolean) {
+        standbyPairingVisible = visible
+    }
+
+    @Synchronized
+    fun currentPairingPin(nowMs: Long = System.currentTimeMillis()): String {
+        if (nowMs - pairingPinCreatedAtMs >= PAIRING_CODE_TTL_MS) {
+            val next = ServerSecurity.generatePairingPin()
+            pairingPinCreatedAtMs = nowMs
+            _pairingPinFlow.value = next
+        }
+        return _pairingPinFlow.value
+    }
+
+    @Synchronized
     fun rotatePairingPin(): String {
         val next = ServerSecurity.generatePairingPin()
-        pairingPin = next
+        pairingPinCreatedAtMs = System.currentTimeMillis()
+        _pairingPinFlow.value = next
         return next
     }
 
     fun start() {
+        if (!scope.coroutineContext[kotlinx.coroutines.Job]!!.isActive) {
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        }
         startHttpServer()
     }
 
@@ -145,6 +243,22 @@ class ParityDiagServer(
         runCatching { httpServer?.stop(250, 500) }
         httpServer = null
         scope.cancel()
+    }
+
+    fun restartForSanUpdate() {
+        stop()
+        start()
+    }
+
+    fun restartForTlsRotation() {
+        stop()
+        tlsKeyStore.regenerate(activeLanIp())
+        start()
+    }
+
+    private fun activeLanIp(): String? {
+        val interfaces = activeInterfacesProvider()
+        return HardwareProbe.selectBestLanIpv4(interfaces.map { it.name to it.ipv4Address })
     }
 
     private fun extractBearerToken(authHeader: String?): String? {
@@ -159,34 +273,98 @@ class ParityDiagServer(
 
     private fun isValidAuthHeader(authHeader: String?): Boolean {
         val token = extractBearerToken(authHeader) ?: return false
-        return ServerSecurity.constantTimeEquals(token, playbackManager.prefs.authToken)
+        return playbackManager.prefs.isValidSessionToken(token)
+    }
+
+    private suspend inline fun <reified T> receiveBoundedJson(
+        call: ApplicationCall,
+        maxBytes: Int = MAX_JSON_BODY_BYTES
+    ): T? {
+        val channel = call.receiveChannel()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(1024)
+        var total = 0
+        val completed = withTimeoutOrNull(10_000L) {
+            while (true) {
+                val read = channel.readAvailable(buf, 0, minOf(buf.size, maxBytes - total + 1))
+                if (read == -1) break
+                if (read > 0) {
+                    total += read
+                    if (total > maxBytes) {
+                        call.respond(HttpStatusCode.PayloadTooLarge, "Request body too large")
+                        return@withTimeoutOrNull false
+                    }
+                    out.write(buf, 0, read)
+                }
+            }
+            true
+        }
+        if (completed == null) {
+            call.respond(HttpStatusCode.RequestTimeout, "Request body read timed out")
+            return null
+        }
+        if (!completed) return null
+        val text = out.toString(Charsets.UTF_8.name())
+        val parsed = runCatching { compactJson.decodeFromString<T>(text) }.getOrNull()
+        if (parsed == null) {
+            call.respond(HttpStatusCode.BadRequest, "Invalid JSON payload")
+            return null
+        }
+        return parsed
     }
 
     private fun startHttpServer() {
         if (httpServer != null) return
-        httpServer = embeddedServer(CIO, port = 8080, host = "0.0.0.0") {
+        val tlsBundle = currentTlsBundle()
+        httpServer = embeddedServer(Netty, configure = {
+            requestReadTimeoutSeconds = 15
+            responseWriteTimeoutSeconds = 30
+            connector {
+                host = "0.0.0.0"
+                port = httpDialPort
+            }
+            sslConnector(
+                keyStore = tlsBundle.keyStore,
+                keyAlias = tlsBundle.alias,
+                keyStorePassword = { tlsBundle.password },
+                privateKeyPassword = { tlsBundle.password }
+            ) {
+                host = "0.0.0.0"
+                port = httpsPort
+            }
+        }) {
             install(ContentNegotiation) {
                 json(json)
             }
-            install(WebSockets)
+            install(WebSockets) {
+                maxFrameSize = MAX_WS_FRAME_BYTES
+            }
 
             intercept(ApplicationCallPipeline.Plugins) {
+                val isHttps = call.request.local.scheme.equals("https", ignoreCase = true)
+                val connectorPort = if (isHttps) httpsPort else httpDialPort
+                val connectorScheme = if (isHttps) "https" else "http"
+
                 call.response.header("X-Frame-Options", "DENY")
                 call.response.header("X-Content-Type-Options", "nosniff")
                 call.response.header("Referrer-Policy", "no-referrer")
                 call.response.header(
                     "Content-Security-Policy",
-                    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ws:; frame-ancestors 'none'"
+                    "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' wss:; frame-ancestors 'none'"
                 )
+                if (isHttps) {
+                    call.response.header("Strict-Transport-Security", "max-age=31536000")
+                }
 
-                val lanIp = HardwareProbe.collectNetwork().ipv4Address
+                val interfaces = activeInterfacesProvider()
+                val lanIps = interfaces.map { it.ipv4Address }
                 val remoteIp = call.request.local.remoteAddress
                 val host = call.request.header(HttpHeaders.Host)
                 val origin = call.request.header(HttpHeaders.Origin)
 
-                if (!ServerSecurity.isPrivateOrLoopbackIp(remoteIp) ||
-                    !ServerSecurity.isAllowedHostHeader(host, lanIp, 8080) ||
-                    !ServerSecurity.isAllowedOriginHeader(origin, lanIp, 8080)
+                if (!HardwareProbe.isLocalSubnetOrLoopback(remoteIp, interfaces) ||
+                    !ServerSecurity.isAllowedHostHeader(host, lanIps, connectorPort) ||
+                    !ServerSecurity.isAllowedOriginHeader(origin, lanIps, connectorScheme, connectorPort)
                 ) {
                     call.respond(HttpStatusCode.Forbidden, "Forbidden")
                     finish()
@@ -194,7 +372,17 @@ class ParityDiagServer(
                 }
 
                 val path = call.request.path()
-                if (path.startsWith("/dial/")) {
+                if (!isHttps) {
+                    if (!path.startsWith("/dial/")) {
+                        call.respond(HttpStatusCode.Forbidden, "HTTPS required on :$httpsPort")
+                        finish()
+                        return@intercept
+                    }
+                    if (HardwareProbe.isLoopbackAddressLiteral(remoteIp)) {
+                        call.respond(HttpStatusCode.Forbidden, "Loopback not allowed on DIAL")
+                        finish()
+                        return@intercept
+                    }
                     if (!origin.isNullOrBlank()) {
                         call.respond(HttpStatusCode.Forbidden, "Origin not allowed on DIAL")
                         finish()
@@ -203,14 +391,26 @@ class ParityDiagServer(
                     return@intercept
                 }
 
+                if (path.startsWith("/dial/")) {
+                    call.respond(HttpStatusCode.NotFound, "Not found on HTTPS")
+                    finish()
+                    return@intercept
+                }
+
                 val isPublic = path == "/" ||
                     path == "/app.js" ||
                     path == "/api/health" ||
+                    path == "/api/pair/challenge" ||
                     path == "/api/pair" ||
-                    path == "/ws/control"
+                    path == "/ws/control" ||
+                    path == "/update"
 
                 if (!isPublic && !isValidAuthHeader(call.request.header(HttpHeaders.Authorization))) {
-                    call.respond(HttpStatusCode.Unauthorized, "Unauthorized")
+                    if (!authFailureLimiter.tryConsume(remoteIp)) {
+                        call.respond(HttpStatusCode.TooManyRequests, "Too many unauthorized attempts")
+                    } else {
+                        call.respond(HttpStatusCode.Unauthorized, "Unauthorized")
+                    }
                     finish()
                     return@intercept
                 }
@@ -221,7 +421,8 @@ class ParityDiagServer(
                     prefs = playbackManager.prefs,
                     playbackManager = playbackManager,
                     loungeClient = loungeClient,
-                    onWakePlayerUi = onWakePlayerUi
+                    onWakePlayerUi = onWakePlayerUi,
+                    httpPort = httpDialPort
                 )
 
                 get("/") {
@@ -241,28 +442,87 @@ class ParityDiagServer(
                             service = "projcast",
                             deviceUuid = playbackManager.prefs.deviceUuid,
                             pairingRequired = true,
-                            otaArmed = otaGate.isArmed()
+                            otaArmed = otaGate.isArmed(),
+                            httpsPort = httpsPort,
+                            certFingerprint = currentTlsBundle().spkiSha256Hex
+                        )
+                    )
+                }
+
+                get("/api/pair/challenge") {
+                    if (requireVisibleStandbyForPairing && !standbyPairingVisible) {
+                        call.respond(
+                            HttpStatusCode.Forbidden,
+                            "Open the ProjCast standby screen on the projector to pair."
+                        )
+                        return@get
+                    }
+                    val remoteIp = call.request.local.remoteAddress
+                    if (!challengeRateLimiter.tryConsume(remoteIp)) {
+                        call.respond(HttpStatusCode.TooManyRequests, "Too many pairing challenge requests")
+                        return@get
+                    }
+                    call.respond(
+                        HttpStatusCode.OK,
+                        PairChallengeResponse(
+                            nonce = challengeStore.issueChallenge(),
+                            certFingerprint = currentTlsBundle().spkiSha256Hex
                         )
                     )
                 }
 
                 post("/api/pair") {
+                    if (requireVisibleStandbyForPairing && !standbyPairingVisible) {
+                        call.respond(
+                            HttpStatusCode.Forbidden,
+                            "Open the ProjCast standby screen on the projector to pair."
+                        )
+                        return@post
+                    }
                     val remoteIp = call.request.local.remoteAddress
-                    if (!pairRateLimiter.tryConsume(remoteIp)) {
+                    if (pairRateLimiter.isGloballyLocked() || !pairRateLimiter.tryConsume(remoteIp)) {
                         call.respond(HttpStatusCode.TooManyRequests, "Too many pairing attempts")
                         return@post
                     }
-                    val req = call.receive<PairRequest>()
-                    val digitsOnly = req.pin.filter { it.isDigit() }
-                    if (!ServerSecurity.constantTimeEquals(digitsOnly, pairingPin)) {
-                        call.respond(HttpStatusCode.Unauthorized, "Invalid pairing PIN")
+                    val req = receiveBoundedJson<PairRequest>(call, 1024) ?: return@post
+                    val clientNonce = req.clientNonce.trim().lowercase()
+                    val proof = req.proof.trim().lowercase()
+                    if (clientNonce.length !in 16..64 || !clientNonce.all { it in '0'..'9' || it in 'a'..'f' } ||
+                        !ServerSecurity.isValidSha256Hex(proof) ||
+                        !challengeStore.consumeChallenge(req.nonce)
+                    ) {
+                        val failure = pairRateLimiter.recordFailure()
+                        if (failure.shouldRotatePin) {
+                            rotatePairingPin()
+                        }
+                        call.respond(HttpStatusCode.Unauthorized, "Expired or invalid pairing challenge")
                         return@post
                     }
+                    val spkiHex = currentTlsBundle().spkiSha256Hex
+                    val expectedProof = ServerSecurity.computePairingProof(
+                        code = currentPairingPin(),
+                        spkiSha256Hex = spkiHex,
+                        serverNonce = req.nonce.trim().lowercase(),
+                        clientNonce = clientNonce
+                    )
+                    if (!ServerSecurity.constantTimeEquals(proof, expectedProof)) {
+                        val failure = pairRateLimiter.recordFailure()
+                        if (failure.shouldRotatePin) {
+                            rotatePairingPin()
+                        }
+                        call.respond(HttpStatusCode.Unauthorized, "Invalid pairing code")
+                        return@post
+                    }
+                    pairRateLimiter.recordSuccess()
+                    val sessionToken = ServerSecurity.generateAuthToken()
+                    playbackManager.prefs.addSessionToken(sessionToken)
+                    rotatePairingPin()
                     call.respond(
                         HttpStatusCode.OK,
                         PairResponse(
-                            token = playbackManager.prefs.authToken,
-                            deviceUuid = playbackManager.prefs.deviceUuid
+                            token = sessionToken,
+                            deviceUuid = playbackManager.prefs.deviceUuid,
+                            certFingerprint = spkiHex
                         )
                     )
                 }
@@ -285,7 +545,7 @@ class ParityDiagServer(
                 }
 
                 post("/api/play") {
-                    val req = call.receive<PlayRequest>()
+                    val req = receiveBoundedJson<PlayRequest>(call, MAX_JSON_BODY_BYTES) ?: return@post
                     withContext(Dispatchers.Main) {
                         onWakePlayerUi()
                         playbackManager.playUrl(req.url)
@@ -294,7 +554,7 @@ class ParityDiagServer(
                 }
 
                 post("/api/control") {
-                    val req = call.receive<ControlRequest>()
+                    val req = receiveBoundedJson<ControlRequest>(call, MAX_JSON_BODY_BYTES) ?: return@post
                     handleControl(req)
                     call.respond(HttpStatusCode.OK, playbackManager.state.value)
                 }
@@ -304,8 +564,13 @@ class ParityDiagServer(
                 }
 
                 post("/api/favorites") {
-                    val req = call.receive<FavoriteRequest>()
-                    val list = playbackManager.prefs.addFavoriteChannel(req.channel)
+                    val req = receiveBoundedJson<FavoriteRequest>(call, 1024) ?: return@post
+                    val clean = req.channel.trim().lowercase().removePrefix("@")
+                    if (!ServerSecurity.isValidTwitchChannel(clean)) {
+                        call.respond(HttpStatusCode.BadRequest, "Invalid Twitch channel name")
+                        return@post
+                    }
+                    val list = playbackManager.prefs.addFavoriteChannel(clean)
                     call.respond(HttpStatusCode.OK, list)
                 }
 
@@ -327,7 +592,7 @@ class ParityDiagServer(
                 }
 
                 post("/api/config") {
-                    val req = call.receive<ConfigPayload>()
+                    val req = receiveBoundedJson<ConfigPayload>(call, 2048) ?: return@post
                     if (!ServerSecurity.isValidTwitchClientId(req.twitchClientId) ||
                         !ServerSecurity.isValidSha256Hex(req.twitchSha256Hash)
                     ) {
@@ -352,23 +617,37 @@ class ParityDiagServer(
                 webSocket("/ws/control") {
                     val headerAuthed = isValidAuthHeader(call.request.header(HttpHeaders.Authorization))
                     if (!headerAuthed) {
-                        val firstAuthOk = withTimeoutOrNull(5_000L) {
-                            for (frame in incoming) {
-                                if (frame is Frame.Text) {
-                                    val req = runCatching {
-                                        compactJson.decodeFromString<ControlRequest>(frame.readText())
-                                    }.getOrNull()
-                                    if (req != null &&
-                                        req.action.equals("auth", ignoreCase = true) &&
-                                        ServerSecurity.constantTimeEquals(req.token, playbackManager.prefs.authToken)
-                                    ) {
-                                        return@withTimeoutOrNull true
+                        val remoteIp = call.request.local.remoteAddress
+                        if (!wsPreAuthLimiter.tryConsume(remoteIp)) {
+                            close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "Too many auth attempts"))
+                            return@webSocket
+                        }
+                        if (pendingWebSockets.incrementAndGet() > MAX_PENDING_WS) {
+                            pendingWebSockets.decrementAndGet()
+                            close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "Too many pending handshakes"))
+                            return@webSocket
+                        }
+                        val firstAuthOk = try {
+                            withTimeoutOrNull(5_000L) {
+                                for (frame in incoming) {
+                                    if (frame is Frame.Text) {
+                                        val req = runCatching {
+                                            compactJson.decodeFromString<ControlRequest>(frame.readText())
+                                        }.getOrNull()
+                                        if (req != null &&
+                                            req.action.equals("auth", ignoreCase = true) &&
+                                            playbackManager.prefs.isValidSessionToken(req.token)
+                                        ) {
+                                            return@withTimeoutOrNull true
+                                        }
+                                        return@withTimeoutOrNull false
                                     }
-                                    return@withTimeoutOrNull false
                                 }
-                            }
-                            false
-                        } ?: false
+                                false
+                            } ?: false
+                        } finally {
+                            pendingWebSockets.decrementAndGet()
+                        }
 
                         if (!firstAuthOk) {
                             close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "Unauthorized"))
@@ -376,63 +655,117 @@ class ParityDiagServer(
                         }
                     }
 
-                    val senderJob = launch {
-                        playbackManager.state.collectLatest { state ->
-                            send(Frame.Text(compactJson.encodeToString<PlaybackState>(state)))
-                        }
+                    if (activeWebSockets.incrementAndGet() > MAX_CONCURRENT_WS) {
+                        activeWebSockets.decrementAndGet()
+                        close(CloseReason(CloseReason.Codes.TRY_AGAIN_LATER, "Too many connections"))
+                        return@webSocket
                     }
                     try {
-                        for (frame in incoming) {
-                            if (frame is Frame.Text) {
-                                val text = frame.readText()
-                                runCatching {
-                                    val req = compactJson.decodeFromString<ControlRequest>(text)
-                                    if (!req.action.equals("auth", ignoreCase = true)) {
-                                        handleControl(req)
+                        val senderJob = launch {
+                            playbackManager.state.collectLatest { state ->
+                                send(Frame.Text(compactJson.encodeToString<PlaybackState>(state)))
+                            }
+                        }
+                        try {
+                            for (frame in incoming) {
+                                if (frame is Frame.Text) {
+                                    val text = frame.readText()
+                                    runCatching {
+                                        val req = compactJson.decodeFromString<ControlRequest>(text)
+                                        if (!req.action.equals("auth", ignoreCase = true)) {
+                                            handleControl(req)
+                                        }
                                     }
                                 }
                             }
+                        } finally {
+                            senderJob.cancel()
                         }
                     } finally {
-                        senderJob.cancel()
+                        activeWebSockets.decrementAndGet()
                     }
                 }
 
                 post("/update") {
-                    if (!otaGate.isArmed()) {
+                    if (!otaMutex.tryLock()) {
                         call.respond(
-                            HttpStatusCode.Forbidden,
+                            HttpStatusCode.Conflict,
                             UpdateResponse(
                                 status = "error",
-                                error = "OTA window is locked. Press 'Allow Updates' on the projector remote."
+                                error = "Another OTA update is already in progress."
                             )
                         )
                         return@post
                     }
+                    try {
+                        if (!otaGate.isArmed()) {
+                            _otaArmedState.value = OtaUiState()
+                            call.respond(
+                                HttpStatusCode.Forbidden,
+                                UpdateResponse(
+                                    status = "error",
+                                    error = "OTA window is locked. Press 'Allow Updates' on the projector remote."
+                                )
+                            )
+                            return@post
+                        }
 
-                    otaMutex.withLock {
+                        val otaCandidate = call.request.header("X-ProjCast-OTA-Token")?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: extractBearerToken(call.request.header(HttpHeaders.Authorization))
+
+                        if (!otaGate.consumeOtaCode(otaCandidate)) {
+                            if (!otaGate.isArmed()) {
+                                _otaArmedState.value = OtaUiState()
+                            }
+                            call.respond(
+                                HttpStatusCode.Unauthorized,
+                                UpdateResponse(
+                                    status = "error",
+                                    error = "Invalid or expired one-time OTA code."
+                                )
+                            )
+                            return@post
+                        }
+                        _otaArmedState.value = OtaUiState()
+
                         val tempFile = OtaUpdater.createTempUpdateFile(appContext)
                         if (tempFile.exists()) tempFile.delete()
 
                         val channel = call.receiveChannel()
                         var totalBytes = 0L
                         var exceededLimit = false
-                        withContext(Dispatchers.IO) {
-                            FileOutputStream(tempFile).use { fos ->
-                                val buf = ByteArray(16_384)
-                                while (true) {
-                                    val read = channel.readAvailable(buf, 0, buf.size)
-                                    if (read == -1) break
-                                    if (read > 0) {
-                                        totalBytes += read
-                                        if (totalBytes > OtaUpdater.MAX_APK_BYTES) {
-                                            exceededLimit = true
-                                            break
+                        val completedRead = withTimeoutOrNull(60_000L) {
+                            withContext(Dispatchers.IO) {
+                                FileOutputStream(tempFile).use { fos ->
+                                    val buf = ByteArray(16_384)
+                                    while (true) {
+                                        val read = channel.readAvailable(buf, 0, buf.size)
+                                        if (read == -1) break
+                                        if (read > 0) {
+                                            totalBytes += read
+                                            if (totalBytes > OtaUpdater.MAX_APK_BYTES) {
+                                                exceededLimit = true
+                                                break
+                                            }
+                                            fos.write(buf, 0, read)
                                         }
-                                        fos.write(buf, 0, read)
                                     }
                                 }
                             }
+                            true
+                        }
+
+                        if (completedRead == null) {
+                            tempFile.delete()
+                            call.respond(
+                                HttpStatusCode.RequestTimeout,
+                                UpdateResponse(
+                                    status = "error",
+                                    bytes = totalBytes,
+                                    error = "APK upload timed out."
+                                )
+                            )
+                            return@post
                         }
 
                         if (exceededLimit) {
@@ -445,7 +778,7 @@ class ParityDiagServer(
                                     error = "APK exceeds maximum allowed size (50 MB)."
                                 )
                             )
-                            return@withLock
+                            return@post
                         }
 
                         val verification = OtaUpdater.verifyApkArchive(appContext, tempFile)
@@ -459,16 +792,15 @@ class ParityDiagServer(
                                     error = verification.error ?: "APK verification failed."
                                 )
                             )
-                            return@withLock
+                            return@post
                         }
 
-                        val targetFile = OtaUpdater.getUpdateFile(appContext)
-                        if (targetFile.exists()) targetFile.delete()
+                        val targetFile = OtaUpdater.createTargetUpdateFile(appContext)
                         if (!tempFile.renameTo(targetFile)) {
                             tempFile.copyTo(targetFile, overwrite = true)
                             tempFile.delete()
                         }
-                        otaGate.disarm()
+                        OtaUpdater.pruneOldUpdateFiles(appContext, keepFile = targetFile)
 
                         withContext(Dispatchers.Main) {
                             onUpdateReceived(targetFile)
@@ -479,6 +811,8 @@ class ParityDiagServer(
                             HttpStatusCode.OK,
                             UpdateResponse(status = "installing", bytes = totalBytes)
                         )
+                    } finally {
+                        otaMutex.unlock()
                     }
                 }
             }
@@ -500,5 +834,13 @@ class ParityDiagServer(
                 "quality" -> req.value?.let { playbackManager.setMaxHeight(it.toInt()) }
             }
         }
+    }
+
+    companion object {
+        const val MAX_JSON_BODY_BYTES = 8 * 1024
+        const val MAX_WS_FRAME_BYTES = 16L * 1024L
+        const val MAX_CONCURRENT_WS = 8
+        const val MAX_PENDING_WS = 4
+        const val PAIRING_CODE_TTL_MS = 10 * 60_000L
     }
 }

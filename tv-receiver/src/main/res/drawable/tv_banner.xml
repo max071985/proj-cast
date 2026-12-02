@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Dark Slate Background -->
+    <path
+        android:fillColor="#0C1118"
+        android:pathData="M0,0h320v180h-320z" />
+
+    <!-- Subtle Border -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M6,6h308v168h-308z"
+        android:strokeWidth="2"
+        android:strokeColor="#253042" />
+
+    <!-- Outer Screen Frame -->
+    <path
+        android:fillColor="#151C28"
+        android:pathData="M112,50h96c6.6,0 12,5.4 12,12v56c0,6.6 -5.4,12 -12,12h-96c-6.6,0 -12,-5.4 -12,-12v-56c0,-6.6 5.4,-12 12,-12z"
+        android:strokeWidth="2.5"
+        android:strokeColor="#58A6FF" />
+
+    <!-- Centered Play Emblem -->
+    <path
+        android:fillColor="#58A6FF"
+        android:pathData="M148,72l32,18l-32,18z" />
+</vector>

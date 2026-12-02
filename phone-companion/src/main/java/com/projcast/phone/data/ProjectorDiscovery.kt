@@ -16,6 +16,13 @@ import java.util.concurrent.TimeUnit
 
 object ProjectorDiscovery {
 
+    data class DiscoveredProjector(
+        val ip: String,
+        val deviceUuid: String,
+        val certFingerprint: String,
+        val httpsPort: Int = 8443
+    )
+
     private val ipv4Regex = Regex("""^\d{1,3}(?:\.\d{1,3}){3}$""")
     private val locationIpRegex = Regex("""https?://(\d{1,3}(?:\.\d{1,3}){3})(?::(\d+))?/""")
     private val json = Json { ignoreUnknownKeys = true }
@@ -72,19 +79,21 @@ object ProjectorDiscovery {
         return ip to uuid
     }
 
-    suspend fun discoverProjectorIp(
+    suspend fun discoverProjector(
         context: Context,
         lastKnownIp: String?,
         httpClient: OkHttpClient,
-        expectedUuid: String? = null
-    ): String? = withContext(Dispatchers.IO) {
+        expectedUuid: String? = null,
+        pinnedCertSha256Hex: String? = null
+    ): DiscoveredProjector? = withContext(Dispatchers.IO) {
         val probeClient = httpClient.newBuilder()
             .connectTimeout(1500, TimeUnit.MILLISECONDS)
             .readTimeout(1500, TimeUnit.MILLISECONDS)
             .build()
 
-        if (!lastKnownIp.isNullOrBlank() && isProjCastAlive(lastKnownIp, probeClient, expectedUuid)) {
-            return@withContext lastKnownIp
+        if (!lastKnownIp.isNullOrBlank()) {
+            val direct = probeCandidate(lastKnownIp, probeClient, expectedUuid, pinnedCertSha256Hex)
+            if (direct != null) return@withContext direct
         }
 
         val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -121,9 +130,8 @@ object ProjectorDiscovery {
                         if (!expectedUuid.isNullOrBlank() && candidateUuid != null && candidateUuid != expectedUuid) {
                             continue
                         }
-                        if (isProjCastAlive(candidateIp, probeClient, expectedUuid)) {
-                            return@withContext candidateIp
-                        }
+                        val probed = probeCandidate(candidateIp, probeClient, expectedUuid, pinnedCertSha256Hex)
+                        if (probed != null) return@withContext probed
                     } catch (_: SocketTimeoutException) {
                         // Keep waiting until deadline
                     }
@@ -140,27 +148,64 @@ object ProjectorDiscovery {
         null
     }
 
+    fun probeCandidate(
+        ip: String,
+        client: OkHttpClient,
+        expectedUuid: String? = null,
+        pinnedCertSha256Hex: String? = null,
+        httpsPort: Int = 8443
+    ): DiscoveredProjector? {
+        if (!isValidLanIpv4(ip)) return null
+        if (!pinnedCertSha256Hex.isNullOrBlank()) {
+            val pinnedClient = ProjectorTls.createPinnedClient(client, pinnedCertSha256Hex)
+            val url = HttpUrl.Builder()
+                .scheme("https")
+                .host(ip.trim())
+                .port(httpsPort)
+                .addPathSegments("api/health")
+                .build()
+            val req = Request.Builder().url(url).get().build()
+            return runCatching {
+                pinnedClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string().orEmpty()
+                    val health = json.decodeFromString<HealthResponse>(body)
+                    if (health.service == "projcast" &&
+                        (expectedUuid.isNullOrBlank() || health.deviceUuid == expectedUuid)
+                    ) {
+                        DiscoveredProjector(
+                            ip = ip.trim(),
+                            deviceUuid = health.deviceUuid,
+                            certFingerprint = pinnedCertSha256Hex.trim().lowercase(),
+                            httpsPort = health.httpsPort
+                        )
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull()
+        }
+
+        val (health, observedFp) = ProjectorTls.probeUnpairedHealth(
+            ip = ip,
+            baseClient = client,
+            expectedUuid = expectedUuid,
+            httpsPort = httpsPort
+        ) ?: return null
+        return DiscoveredProjector(
+            ip = ip.trim(),
+            deviceUuid = health.deviceUuid,
+            certFingerprint = observedFp,
+            httpsPort = health.httpsPort
+        )
+    }
+
     fun isProjCastAlive(
         ip: String,
         client: OkHttpClient,
-        expectedUuid: String? = null
+        expectedUuid: String? = null,
+        pinnedCertSha256Hex: String? = null
     ): Boolean {
-        if (!isValidLanIpv4(ip)) return false
-        val url = HttpUrl.Builder()
-            .scheme("http")
-            .host(ip.trim())
-            .port(8080)
-            .addPathSegments("api/health")
-            .build()
-        val req = Request.Builder().url(url).get().build()
-        return runCatching {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use false
-                val body = resp.body?.string().orEmpty()
-                val health = json.decodeFromString<HealthResponse>(body)
-                health.service == "projcast" &&
-                    (expectedUuid.isNullOrBlank() || health.deviceUuid == expectedUuid)
-            }
-        }.getOrDefault(false)
+        return probeCandidate(ip, client, expectedUuid, pinnedCertSha256Hex) != null
     }
 }

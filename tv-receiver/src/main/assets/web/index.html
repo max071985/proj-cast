@@ -97,9 +97,9 @@
 
   <div id="pairCard" class="card hidden">
     <h2>Pair with Projector</h2>
-    <div class="muted" style="margin-bottom:8px;">Enter the 6-digit PIN shown on the projector screen, or scan the QR code.</div>
+    <div class="muted" style="margin-bottom:8px;">Enter the 8-character pairing code shown on the projector standby screen, or scan the QR code.</div>
     <div class="row">
-      <input id="pinInput" type="text" inputmode="numeric" maxlength="6" placeholder="6-digit PIN" />
+      <input id="pinInput" type="text" maxlength="9" placeholder="XXXX-XXXX" />
       <button id="btnPair" class="green">Pair</button>
     </div>
     <div id="pairMsg" class="err"></div>
@@ -165,7 +165,10 @@
   <div id="tabSys" class="hidden">
     <div class="card">
       <h2>Push APK Update (OTA)</h2>
-      <div class="muted" style="margin-bottom:8px;">Press "Allow Updates" on the projector remote to open a 5-minute install window.</div>
+      <div class="muted" style="margin-bottom:8px;">Press "Allow Updates" on the projector remote and enter the one-time OTA code shown on screen.</div>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="otaCodeInput" type="text" placeholder="One-time OTA code (XXXX-XXXX-XXXX)" />
+      </div>
       <div class="row">
         <input type="file" id="apkFile" accept=".apk" />
         <button id="btnPushUpdate" class="green">Upload &amp; Install</button>

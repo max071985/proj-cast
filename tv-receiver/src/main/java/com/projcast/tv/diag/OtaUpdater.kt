@@ -14,6 +14,7 @@ import androidx.core.content.pm.PackageInfoCompat
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.UUID
 
 object OtaUpdater {
 
@@ -49,11 +50,31 @@ object OtaUpdater {
         return File(getUpdateDir(context), "projcast-update.tmp")
     }
 
+    fun createTargetUpdateFile(context: Context): File {
+        return File(getUpdateDir(context), "projcast-update-${UUID.randomUUID()}.apk")
+    }
+
+    fun pruneOldUpdateFiles(context: Context, keepFile: File? = null, maxAgeMs: Long = 10L * 60_000L) {
+        val dir = getUpdateDir(context)
+        val now = System.currentTimeMillis()
+        val files = dir.listFiles() ?: return
+        for (file in files) {
+            if (keepFile != null && file.absolutePath == keepFile.absolutePath) continue
+            if (file.name.endsWith(".tmp") || (now - file.lastModified() > maxAgeMs)) {
+                runCatching { file.delete() }
+            }
+        }
+    }
+
     fun verifyCertDigestsMatch(installed: Set<String>, candidate: Set<String>): Boolean {
         return installed.isNotEmpty() && installed == candidate
     }
 
-    fun verifyApkArchive(context: Context, apkFile: File): ApkVerificationResult {
+    fun verifyApkArchive(
+        context: Context,
+        apkFile: File,
+        requireStrictUpgrade: Boolean = false
+    ): ApkVerificationResult {
         val size = apkFile.length()
         if (size < MIN_APK_BYTES || size > MAX_APK_BYTES) {
             return ApkVerificationResult(false, "Invalid APK size ($size bytes).")
@@ -65,14 +86,8 @@ object OtaUpdater {
         }
 
         val pm = context.packageManager
-        val sigFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            PackageManager.GET_SIGNING_CERTIFICATES
-        } else {
-            @Suppress("DEPRECATION")
-            PackageManager.GET_SIGNATURES
-        }
+        val sigFlag = PackageManager.GET_SIGNING_CERTIFICATES
 
-        @Suppress("DEPRECATION")
         val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, sigFlag)
             ?: return ApkVerificationResult(false, "Unreadable APK archive.")
 
@@ -83,7 +98,6 @@ object OtaUpdater {
             )
         }
 
-        @Suppress("DEPRECATION")
         val installedInfo = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageInfo(
@@ -91,12 +105,19 @@ object OtaUpdater {
                     PackageManager.PackageInfoFlags.of(sigFlag.toLong())
                 )
             } else {
+                @Suppress("DEPRECATION")
                 pm.getPackageInfo(context.packageName, sigFlag)
             }
         }.getOrNull() ?: return ApkVerificationResult(false, "Cannot inspect installed package.")
 
         val candidateVersion = PackageInfoCompat.getLongVersionCode(archiveInfo)
         val installedVersion = PackageInfoCompat.getLongVersionCode(installedInfo)
+        if (requireStrictUpgrade && candidateVersion <= installedVersion) {
+            return ApkVerificationResult(
+                false,
+                "Already installed or older version (candidate=$candidateVersion <= installed=$installedVersion)."
+            )
+        }
         if (candidateVersion < installedVersion) {
             return ApkVerificationResult(
                 false,
@@ -114,19 +135,7 @@ object OtaUpdater {
     }
 
     private fun extractCertDigests(info: PackageInfo): Set<String> {
-        val signatures: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val signingInfo = info.signingInfo
-            if (signingInfo == null) {
-                null
-            } else if (signingInfo.hasMultipleSigners()) {
-                signingInfo.apkContentsSigners
-            } else {
-                signingInfo.signingCertificateHistory
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            info.signatures
-        }
+        val signatures: Array<Signature>? = info.signingInfo?.apkContentsSigners
 
         if (signatures.isNullOrEmpty()) return emptySet()
         val md = MessageDigest.getInstance("SHA-256")

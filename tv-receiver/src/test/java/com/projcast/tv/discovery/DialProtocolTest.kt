@@ -61,6 +61,20 @@ class DialProtocolTest {
     }
 
     @Test
+    fun `buildYouTubeAppStatus omits screenId and loungeToken when running without screenId`() {
+        val xml = DialXmlBuilder.buildYouTubeAppStatus(
+            deviceUuid = "dev-uuid",
+            screenId = null,
+            loungeToken = null,
+            isRunning = true
+        )
+        assertTrue(xml.contains("<state>running</state>"))
+        assertFalse(xml.contains("<screenId>"))
+        assertFalse(xml.contains("<loungeToken>"))
+        assertFalse(xml.contains("<additionalData>"))
+    }
+
+    @Test
     fun `parseFormBody decodes urlencoded v, t, and pairingCode`() {
         val parsed = DialXmlBuilder.parseFormBody("v=dQw4w9WgXcQ&t=42.5&pairingCode=123%20456")
         assertEquals("dQw4w9WgXcQ", parsed["v"])

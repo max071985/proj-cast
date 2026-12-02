@@ -31,6 +31,7 @@ object MediaUrlParser {
 
         val normalized = if (trimmed.contains("://")) trimmed else "https://$trimmed"
         val uri = runCatching { URI(normalized) }.getOrNull() ?: return null
+        if (!uri.userInfo.isNullOrEmpty()) return null
         val host = uri.host?.lowercase()?.removePrefix("www.")?.removePrefix("m.") ?: return null
         val pathSegments = (uri.path ?: "").split('/').filter { it.isNotBlank() }
 
@@ -75,9 +76,7 @@ object MediaUrlParser {
             }
         }
 
-        if (normalized.startsWith("http://", ignoreCase = true) ||
-            normalized.startsWith("https://", ignoreCase = true)
-        ) {
+        if (normalized.startsWith("https://", ignoreCase = true)) {
             val pathLower = (uri.path ?: "").lowercase()
             val isHls = pathLower.endsWith(".m3u8") || normalized.contains(".m3u8", ignoreCase = true)
             return ParsedMediaTarget.DirectUrl(normalized, isHls)

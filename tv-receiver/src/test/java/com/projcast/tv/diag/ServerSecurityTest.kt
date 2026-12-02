@@ -4,10 +4,16 @@ import com.projcast.tv.discovery.SsdpDialResponder
 import com.projcast.tv.media.MediaNetworkGuard
 import com.projcast.tv.youtube.LoungeProtocolParser
 import com.projcast.tv.youtube.LoungeStatus
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
+import java.io.IOException
 import java.net.InetAddress
 
 class ServerSecurityTest {
@@ -23,10 +29,12 @@ class ServerSecurityTest {
 
     @Test
     fun `isAllowedOriginHeader allows absent or matching origin and blocks cross-origin`() {
-        assertTrue(ServerSecurity.isAllowedOriginHeader(null, "192.168.1.50", 8080))
-        assertTrue(ServerSecurity.isAllowedOriginHeader("http://192.168.1.50:8080", "192.168.1.50", 8080))
-        assertFalse(ServerSecurity.isAllowedOriginHeader("https://evil.example", "192.168.1.50", 8080))
-        assertFalse(ServerSecurity.isAllowedOriginHeader("http://192.168.1.99:8080", "192.168.1.50", 8080))
+        assertTrue(ServerSecurity.isAllowedOriginHeader(null, "192.168.1.50", 8080, "http"))
+        assertTrue(ServerSecurity.isAllowedOriginHeader("http://192.168.1.50:8080", "192.168.1.50", 8080, "http"))
+        assertTrue(ServerSecurity.isAllowedOriginHeader("https://192.168.1.50:8443", listOf("192.168.1.50"), "https", 8443))
+        assertFalse(ServerSecurity.isAllowedOriginHeader("http://192.168.1.50:8443", listOf("192.168.1.50"), "https", 8443))
+        assertFalse(ServerSecurity.isAllowedOriginHeader("https://evil.example", "192.168.1.50", 8080, "http"))
+        assertFalse(ServerSecurity.isAllowedOriginHeader("http://192.168.1.99:8080", "192.168.1.50", 8080, "http"))
     }
 
     @Test
@@ -59,15 +67,65 @@ class ServerSecurityTest {
     }
 
     @Test
-    fun `OtaWindowGate arms, expires, and disarms`() {
-        val gate = OtaWindowGate(windowDurationMs = 5_000L)
+    fun `OtaWindowGate arms with one-time code, verifies, locks on failures, and disarms`() {
+        val gate = OtaWindowGate(windowDurationMs = 5_000L, maxFailedAttempts = 5)
         assertFalse(gate.isArmed(1000L))
-        gate.arm(1000L)
+        val code = gate.arm(1000L)
+        assertTrue(code.isNotBlank())
         assertTrue(gate.isArmed(3000L))
+        assertFalse(gate.verifyOtaCode("WRONG-CODE", 3100L))
+        assertTrue(gate.verifyOtaCode(code.lowercase().replace("-", ""), 3200L))
         assertFalse(gate.isArmed(6000L))
+
         gate.arm(10_000L)
-        gate.disarm()
-        assertFalse(gate.isArmed(10_500L))
+        repeat(5) {
+            assertFalse(gate.verifyOtaCode("BAD-0000-0000", 10_100L))
+        }
+        assertFalse(gate.isArmed(10_200L))
+    }
+
+    @Test
+    fun `PairRateLimiter caps tracked IPs and triggers global PIN rotation on repeated failures`() {
+        val limiter = PairRateLimiter(
+            maxAttempts = 5,
+            windowMs = 60_000L,
+            maxTrackedIps = 4,
+            maxGlobalFailures = 3,
+            globalWindowMs = 60_000L,
+            globalLockDurationMs = 30_000L
+        )
+        for (i in 1..10) {
+            limiter.tryConsume("192.168.1.$i", 1000L)
+        }
+        assertTrue(limiter.trackedIpCount() <= 4)
+
+        assertFalse(limiter.recordFailure(2000L).shouldRotatePin)
+        assertFalse(limiter.recordFailure(2100L).shouldRotatePin)
+        val third = limiter.recordFailure(2200L)
+        assertTrue(third.shouldRotatePin)
+        assertTrue(third.globallyLocked)
+        assertFalse(limiter.tryConsume("192.168.1.99", 2300L))
+        assertTrue(limiter.tryConsume("192.168.1.99", 33_000L))
+    }
+
+    @Test
+    fun `HardwareProbe isIpInSubnet validates subnet mask accurately`() {
+        assertTrue(HardwareProbe.isIpInSubnet("192.168.1.99", "192.168.1.50", 24))
+        assertFalse(HardwareProbe.isIpInSubnet("192.168.2.99", "192.168.1.50", 24))
+        assertTrue(HardwareProbe.isIpInSubnet("::ffff:10.0.0.5", "10.0.0.1", 8))
+        val interfaces = listOf(ActiveLanInterface("wlan0", "192.168.1.50", 24))
+        assertTrue(HardwareProbe.isLocalSubnetOrLoopback("127.0.0.1", interfaces))
+        assertTrue(HardwareProbe.isLocalSubnetOrLoopback("192.168.1.25", interfaces))
+        assertFalse(HardwareProbe.isLocalSubnetOrLoopback("10.0.0.5", interfaces))
+    }
+
+    @Test
+    fun `isValidTwitchChannel allows valid names and rejects delimiters and URLs`() {
+        assertTrue(ServerSecurity.isValidTwitchChannel("shroud"))
+        assertTrue(ServerSecurity.isValidTwitchChannel("caedrel_tv"))
+        assertFalse(ServerSecurity.isValidTwitchChannel("a,b"))
+        assertFalse(ServerSecurity.isValidTwitchChannel("https://evil.com/x"))
+        assertFalse(ServerSecurity.isValidTwitchChannel("bad/path"))
     }
 
     @Test
@@ -106,18 +164,46 @@ class ServerSecurityTest {
     }
 
     @Test
-    fun `MediaNetworkGuard allows LAN and public IPs and blocks loopback link-local multicast`() {
-        assertFalse(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("10.0.0.5")))
-        assertFalse(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("192.168.1.50")))
-        assertFalse(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("93.184.216.34")))
+    fun `MediaNetworkGuard blocks all private, CGNAT, ULA, IPv4-mapped, loopback, and allows public IPs`() {
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("10.0.0.5")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("192.168.1.50")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("172.16.0.1")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("100.64.0.1")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("fd00::1")))
         assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("127.0.0.1")))
         assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("169.254.169.254")))
         assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("224.0.0.1")))
         assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("0.0.0.0")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("::ffff:127.0.0.1")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("::ffff:192.168.1.1")))
 
+        assertFalse(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("93.184.216.34")))
         assertTrue(MediaNetworkGuard.requiresHttps("www.youtube.com"))
         assertTrue(MediaNetworkGuard.requiresHttps("gql.twitch.tv"))
         assertFalse(MediaNetworkGuard.requiresHttps("192.168.1.50"))
+    }
+
+    @Test
+    fun `MediaNetworkGuard strictMediaInterceptor blocks IP literals and HTTP URLs before DNS`() {
+        val client = OkHttpClient.Builder()
+            .dns(MediaNetworkGuard.safeDns)
+            .addInterceptor(MediaNetworkGuard.strictMediaInterceptor)
+            .addNetworkInterceptor(MediaNetworkGuard.safeNetworkInterceptor)
+            .build()
+
+        for (blocked in listOf(
+            "https://127.0.0.1/secret",
+            "https://192.168.1.1/admin",
+            "https://169.254.169.254/latest/meta-data",
+            "http://example.com/stream.m3u8"
+        )) {
+            try {
+                client.newCall(Request.Builder().url(blocked).build()).execute().close()
+                fail("Expected IOException for $blocked")
+            } catch (e: IOException) {
+                assertNotNull(e.message)
+            }
+        }
     }
 
     @Test
@@ -126,5 +212,77 @@ class ServerSecurityTest {
         assertFalse(SsdpDialResponder.isValidSsdpSender(InetAddress.getByName("192.168.1.20"), 1900))
         assertFalse(SsdpDialResponder.isValidSsdpSender(InetAddress.getByName("192.168.1.20"), 500))
         assertFalse(SsdpDialResponder.isValidSsdpSender(InetAddress.getByName("8.8.8.8"), 54321))
+    }
+
+    @Test
+    fun `HardwareProbe rejects prefixLength 0, non-LAN interfaces, and CGNAT or public IPs`() {
+        assertFalse(HardwareProbe.isIpInSubnet("8.8.8.8", "192.168.1.50", 0))
+        assertFalse(HardwareProbe.isIpInSubnet("192.168.1.99", "192.168.1.50", 0))
+        assertFalse(HardwareProbe.isIpInSubnet("192.168.1.99", "192.168.1.50", 7))
+        assertFalse(HardwareProbe.isIpInSubnet("192.168.1.99", "192.168.1.50", 33))
+        assertFalse(HardwareProbe.isIpInSubnet("100.64.0.2", "100.64.0.1", 24))
+        assertFalse(HardwareProbe.isIpInSubnet("8.8.8.8", "8.8.8.1", 24))
+
+        assertTrue(HardwareProbe.isAllowedLanInterfaceName("wlan0"))
+        assertTrue(HardwareProbe.isAllowedLanInterfaceName("eth0"))
+        assertFalse(HardwareProbe.isAllowedLanInterfaceName("tun0"))
+        assertFalse(HardwareProbe.isAllowedLanInterfaceName("wg0"))
+        assertFalse(HardwareProbe.isAllowedLanInterfaceName("tailscale0"))
+        assertFalse(HardwareProbe.isAllowedLanInterfaceName("ppp0"))
+        assertFalse(HardwareProbe.isAllowedLanInterfaceName("rmnet_data0"))
+    }
+
+    @Test
+    fun `computePairingProof binds code to SPKI and nonces and PairChallengeStore is single-use`() {
+        val spki = "a1b2c3d4".repeat(8)
+        val proof = ServerSecurity.computePairingProof(
+            code = "ABCD-2345",
+            spkiSha256Hex = spki,
+            serverNonce = "00112233445566778899aabbccddeeff",
+            clientNonce = "ffeeddccbbaa99887766554433221100"
+        )
+        assertEquals(64, proof.length)
+        assertEquals(
+            proof,
+            ServerSecurity.computePairingProof(
+                code = "abcd2345",
+                spkiSha256Hex = spki.uppercase(),
+                serverNonce = "00112233445566778899aabbccddeeff",
+                clientNonce = "ffeeddccbbaa99887766554433221100"
+            )
+        )
+        val mitmProof = ServerSecurity.computePairingProof(
+            code = "ABCD-2345",
+            spkiSha256Hex = "f0e1d2c3".repeat(8),
+            serverNonce = "00112233445566778899aabbccddeeff",
+            clientNonce = "ffeeddccbbaa99887766554433221100"
+        )
+        assertFalse(ServerSecurity.constantTimeEquals(proof, mitmProof))
+
+        val store = PairChallengeStore(maxChallenges = 4, ttlMs = 10_000L)
+        val nonce = store.issueChallenge(1_000L)
+        assertTrue(store.consumeChallenge(nonce, 5_000L))
+        assertFalse(store.consumeChallenge(nonce, 5_001L))
+        val expired = store.issueChallenge(1_000L)
+        assertFalse(store.consumeChallenge(expired, 12_000L))
+    }
+
+    @Test
+    fun `OtaWindowGate consumeOtaCode atomically disarms on first valid match`() {
+        val gate = OtaWindowGate(windowDurationMs = 5_000L, maxFailedAttempts = 5)
+        val code = gate.arm(1_000L)
+        assertTrue(gate.consumeOtaCode(code, 2_000L))
+        assertFalse(gate.isArmed(2_001L))
+        assertFalse(gate.consumeOtaCode(code, 2_002L))
+    }
+
+    @Test
+    fun `MediaNetworkGuard blocks IPv6 transition and special ranges while allowing global IPv6`() {
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("::192.168.1.1")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("64:ff9b:1::1")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("2002:c0a8:0101::1")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("2001:db8::1")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("2001:0::1")))
+        assertFalse(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("2606:2800:220:1:248:1893:25c8:1946")))
     }
 }

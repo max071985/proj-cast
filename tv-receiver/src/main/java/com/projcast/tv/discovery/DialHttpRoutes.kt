@@ -1,8 +1,10 @@
 package com.projcast.tv.discovery
 
 import com.projcast.tv.diag.HardwareProbe
+import com.projcast.tv.diag.PairRateLimiter
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.player.PlaybackManager
+import com.projcast.tv.player.PlaybackState
 import com.projcast.tv.youtube.LoungeSessionClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -19,9 +21,11 @@ import io.ktor.server.routing.post
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 
 private val VIDEO_ID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
+private val PAIRING_CODE_REGEX = Regex("^[a-zA-Z0-9_-]{8,64}$")
 
 fun Route.registerDialRoutes(
     prefs: AppPrefs,
@@ -30,7 +34,13 @@ fun Route.registerDialRoutes(
     onWakePlayerUi: () -> Unit,
     httpPort: Int = 8080
 ) {
+    val dialMutationLimiter = PairRateLimiter(maxAttempts = 6, windowMs = 60_000L)
+
     get("/dial/device-desc.xml") {
+        if (!prefs.dialEnabled) {
+            call.respond(HttpStatusCode.NotFound, "DIAL disabled")
+            return@get
+        }
         val hostIp = resolveHostIp(call)
         call.response.header("Application-URL", "http://$hostIp:$httpPort/dial/apps/")
         val xml = DialXmlBuilder.buildDeviceDescription(prefs.deviceName, prefs.deviceUuid)
@@ -38,12 +48,19 @@ fun Route.registerDialRoutes(
     }
 
     suspend fun handleYouTubeStatus(call: ApplicationCall) {
+        if (!prefs.dialEnabled) {
+            call.respond(HttpStatusCode.NotFound, "DIAL disabled")
+            return
+        }
         val status = loungeClient.status.value
+        val isActiveSession = status.connectedClients > 0 ||
+            playbackManager.state.value.sourceType == "YOUTUBE"
+        // Never expose screenId or loungeToken over unauthenticated LAN HTTP
         val xml = DialXmlBuilder.buildYouTubeAppStatus(
             deviceUuid = prefs.deviceUuid,
-            screenId = status.screenId ?: prefs.loungeScreenId,
-            loungeToken = status.loungeToken,
-            isRunning = !status.screenId.isNullOrBlank()
+            screenId = null,
+            loungeToken = null,
+            isRunning = isActiveSession
         )
         call.respondText(xml, ContentType.Application.Xml, HttpStatusCode.OK)
     }
@@ -57,13 +74,37 @@ fun Route.registerDialRoutes(
     }
 
     suspend fun handleYouTubeLaunch(call: ApplicationCall) {
-        val body = readBoundedBody(call, maxBytes = 8192)
+        if (!prefs.dialEnabled) {
+            call.respond(HttpStatusCode.NotFound, "DIAL disabled")
+            return
+        }
+        val remoteIp = call.request.local.remoteAddress
+        if (!dialMutationLimiter.tryConsume(remoteIp)) {
+            call.respond(HttpStatusCode.TooManyRequests, "Too many DIAL requests")
+            return
+        }
+        val curState = playbackManager.state.value
+        val isBusyWithOtherSource = curState.status != PlaybackState.STATUS_IDLE &&
+            curState.status != PlaybackState.STATUS_ERROR &&
+            curState.sourceType.isNotBlank() &&
+            !curState.sourceType.startsWith("YOUTUBE", ignoreCase = true)
+        if (isBusyWithOtherSource) {
+            call.respond(HttpStatusCode.Conflict, "Another stream is currently playing")
+            return
+        }
+        val body = withTimeoutOrNull(10_000L) {
+            readBoundedBody(call, maxBytes = 8192)
+        }
+        if (body == null) {
+            call.respond(HttpStatusCode.RequestTimeout, "DIAL request body timed out")
+            return
+        }
         val params = DialXmlBuilder.parseFormBody(body)
         loungeClient.recordDialPost(body)
         loungeClient.start()
 
         val pairingCode = (params["pairingCode"] ?: params["pairing_code"])?.trim()
-        if (!pairingCode.isNullOrEmpty()) {
+        if (!pairingCode.isNullOrEmpty() && PAIRING_CODE_REGEX.matches(pairingCode)) {
             loungeClient.registerPairingCode(pairingCode)
         }
 
@@ -94,8 +135,19 @@ fun Route.registerDialRoutes(
     }
 
     delete("/dial/apps/YouTube/run") {
+        if (!prefs.dialEnabled) {
+            call.respond(HttpStatusCode.NotFound, "DIAL disabled")
+            return@delete
+        }
+        val remoteIp = call.request.local.remoteAddress
+        if (!dialMutationLimiter.tryConsume(remoteIp)) {
+            call.respond(HttpStatusCode.TooManyRequests, "Too many DIAL requests")
+            return@delete
+        }
         withContext(Dispatchers.Main) {
-            playbackManager.stop()
+            if (playbackManager.state.value.sourceType == "YOUTUBE") {
+                playbackManager.stop()
+            }
         }
         call.respond(HttpStatusCode.OK, "")
     }

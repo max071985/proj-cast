@@ -89,6 +89,8 @@ import com.projcast.phone.data.ConfigPayload
 import com.projcast.phone.data.ConnectionStatus
 import com.projcast.phone.data.PlaybackState
 import com.projcast.phone.data.ProjectorClient
+import com.projcast.phone.data.ProjectorTls
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -96,6 +98,7 @@ fun CompanionScreen(client: ProjectorClient) {
     val projectorIp by client.projectorIp.collectAsState()
     val connStatus by client.connectionStatus.collectAsState()
     val pairingRequired by client.pairingRequired.collectAsState()
+    val pendingCertFingerprint by client.pendingCertFingerprint.collectAsState()
     val pendingShareTarget by client.pendingShareTarget.collectAsState()
     val state by client.playbackState.collectAsState()
     val favorites by client.favorites.collectAsState()
@@ -166,6 +169,7 @@ fun CompanionScreen(client: ProjectorClient) {
             if (pairingRequired && !projectorIp.isNullOrBlank()) {
                 PairingPinCard(
                     projectorIp = projectorIp.orEmpty(),
+                    certFingerprint = pendingCertFingerprint,
                     onPair = { pin -> client.pairWithPin(pin) }
                 )
             }
@@ -183,7 +187,7 @@ fun CompanionScreen(client: ProjectorClient) {
 
             FavoritesCard(
                 favorites = favorites,
-                onPlayFavorite = { channel -> client.queueOrPlay(channel) },
+                onPlayFavorite = { channel -> client.queueOrPlay("twitch:$channel") },
                 onRemoveFavorite = { channel -> client.removeFavorite(channel) },
                 onOpenAddDialog = { showAddFavoriteDialog = true }
             )
@@ -203,13 +207,17 @@ fun CompanionScreen(client: ProjectorClient) {
     }
 
     if (pendingShareTarget != null) {
+        val rawTarget = pendingShareTarget.orEmpty()
+        val parsedHost = rawTarget.toHttpUrlOrNull()?.host
+            ?: runCatching { java.net.URI(rawTarget).host }.getOrNull()
         AlertDialog(
             onDismissRequest = { client.dismissSharedTarget() },
             title = { Text("Cast to Projector?") },
             text = {
+                val hostLine = if (!parsedHost.isNullOrBlank()) "Host: $parsedHost\n" else ""
                 Text(
-                    "Send to ${projectorIp ?: "projector"}:\n${pendingShareTarget.orEmpty()}",
-                    maxLines = 4,
+                    "Send to ${projectorIp ?: "projector"}:\n$hostLine$rawTarget",
+                    maxLines = 5,
                     overflow = TextOverflow.Ellipsis
                 )
             },
@@ -770,6 +778,7 @@ private fun AddFavoriteDialog(
 @Composable
 private fun PairingPinCard(
     projectorIp: String,
+    certFingerprint: String?,
     onPair: (String) -> Unit
 ) {
     var pinText by remember { mutableStateOf("") }
@@ -789,21 +798,30 @@ private fun PairingPinCard(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
+            if (!certFingerprint.isNullOrBlank()) {
+                Text(
+                    text = "SPKI: ${ProjectorTls.formatShortFingerprint(certFingerprint)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
             Text(
-                text = "Enter the 6-digit PIN shown on the projector standby screen.",
+                text = "Enter the 8-character pairing code shown on the projector standby screen.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             OutlinedTextField(
                 value = pinText,
-                onValueChange = { if (it.length <= 6) pinText = it.filter { ch -> ch.isDigit() } },
+                onValueChange = {
+                    pinText = it.uppercase().filter { ch -> ch.isLetterOrDigit() || ch == '-' }.take(9)
+                },
                 singleLine = true,
-                placeholder = { Text("6-digit PIN") },
+                placeholder = { Text("XXXX-XXXX") },
                 modifier = Modifier.fillMaxWidth()
             )
             Button(
                 onClick = { onPair(pinText) },
-                enabled = pinText.length == 6,
+                enabled = pinText.count { it.isLetterOrDigit() } == 8,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Pair Projector")
@@ -882,14 +900,17 @@ private fun SettingsBottomSheet(
                 ) {
                     OutlinedTextField(
                         value = pinText,
-                        onValueChange = { if (it.length <= 6) pinText = it.filter { ch -> ch.isDigit() } },
-                        label = { Text("6-digit Pairing PIN") },
+                        onValueChange = {
+                            pinText = it.uppercase().filter { ch -> ch.isLetterOrDigit() || ch == '-' }.take(9)
+                        },
+                        label = { Text("8-char Pairing Code") },
+                        placeholder = { Text("XXXX-XXXX") },
                         singleLine = true,
                         modifier = Modifier.weight(1f)
                     )
                     Button(
                         onClick = { onPairWithPin(pinText) },
-                        enabled = pinText.length == 6
+                        enabled = pinText.count { it.isLetterOrDigit() } == 8
                     ) {
                         Text("Pair")
                     }

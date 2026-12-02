@@ -148,7 +148,7 @@ class LoungeSessionClient(
                 .add("screen_id", screenId)
                 .add("screen_name", prefs.deviceName)
                 .add("lounge_token", token)
-                .add("access_type", "permanent")
+                .add("access_type", "temporary")
                 .add("app", "youtube-desktop")
                 .build()
             val req = Request.Builder()
@@ -199,13 +199,6 @@ class LoungeSessionClient(
                         loungeToken = token,
                         lastError = null
                     )
-                }
-
-                if (_status.value.pairingCode.isNullOrBlank()) {
-                    runCatching { fetchPairingCode(screenId, token) }
-                        .onSuccess { code ->
-                            _status.update { it.copy(pairingCode = code) }
-                        }
                 }
 
                 cookieStore.clear()
@@ -286,7 +279,7 @@ class LoungeSessionClient(
 
     private fun fetchPairingCode(screenId: String, token: String): String {
         val body = FormBody.Builder()
-            .add("access_type", "permanent")
+            .add("access_type", "temporary")
             .add("app", "youtube-desktop")
             .add("lounge_token", token)
             .add("screen_id", screenId)
@@ -418,7 +411,7 @@ class LoungeSessionClient(
                 val count = LoungeProtocolParser.countRemoteClients(event.payload)
                 _status.update { it.copy(connectedClients = count) }
                 if (prevCount > 0 && count == 0) {
-                    stopYouTubeCastPlayback()
+                    stopYouTubeCastPlayback(rotateScreenId = true)
                 }
             }
             "remoteConnected" -> {
@@ -426,8 +419,9 @@ class LoungeSessionClient(
                 pushVolume(playbackManager.state.value.volumePercent)
             }
             "remoteDisconnected" -> {
+                val prevClients = _status.value.connectedClients
                 _status.update { it.copy(connectedClients = (it.connectedClients - 1).coerceAtLeast(0)) }
-                stopYouTubeCastPlayback()
+                stopYouTubeCastPlayback(rotateScreenId = prevClients > 0)
             }
             "clearPlaylist" -> stopYouTubeCastPlayback()
             "setPlaylist" -> if (obj != null) {
@@ -511,7 +505,7 @@ class LoungeSessionClient(
         }
     }
 
-    private suspend fun stopYouTubeCastPlayback() {
+    private suspend fun stopYouTubeCastPlayback(rotateScreenId: Boolean = false) {
         queueVideoIds.clear()
         queueIndex = 0
         activeListId = null
@@ -522,6 +516,10 @@ class LoungeSessionClient(
             }
         }
         pushNowPlayingAndState(playbackManager.state.value)
+        if (rotateScreenId) {
+            prefs.loungeScreenId = null
+            resetAndReconnect()
+        }
     }
 
     private suspend fun playQueueOffset(delta: Int) {

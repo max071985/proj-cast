@@ -54,18 +54,29 @@ data class HealthResponse(
     val service: String = "",
     val deviceUuid: String = "",
     val pairingRequired: Boolean = true,
-    val otaArmed: Boolean = false
+    val otaArmed: Boolean = false,
+    val httpsPort: Int = 8443,
+    val certFingerprint: String = ""
+)
+
+@Serializable
+data class PairChallengeResponse(
+    val nonce: String,
+    val certFingerprint: String = ""
 )
 
 @Serializable
 data class PairRequest(
-    val pin: String
+    val nonce: String,
+    val clientNonce: String,
+    val proof: String
 )
 
 @Serializable
 data class PairResponse(
     val token: String,
-    val deviceUuid: String
+    val deviceUuid: String,
+    val certFingerprint: String = ""
 )
 
 enum class ConnectionStatus {

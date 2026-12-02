@@ -18,3 +18,4 @@ signing.properties
 .env.*
 *.local.ps1
 *.local.psd1
+docs/INITIAL_PROMPT.md

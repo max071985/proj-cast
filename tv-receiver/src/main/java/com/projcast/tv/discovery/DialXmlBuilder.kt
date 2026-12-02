@@ -75,6 +75,16 @@ object DialXmlBuilder {
 </service>"""
         }
 
+        if (isRunning) {
+            return """<?xml version="1.0" encoding="UTF-8"?>
+<service xmlns="urn:dial-multiscreen-org:schemas:dial" dialVer="2.1">
+  <name>YouTube</name>
+  <options allowStop="true"/>
+  <state>running</state>
+  <link rel="run" href="run"/>
+</service>"""
+        }
+
         return """<?xml version="1.0" encoding="UTF-8"?>
 <service xmlns="urn:dial-multiscreen-org:schemas:dial" dialVer="2.1">
   <name>YouTube</name>

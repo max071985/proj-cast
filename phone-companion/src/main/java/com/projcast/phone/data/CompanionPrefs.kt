@@ -19,28 +19,27 @@ class CompanionPrefs(context: Context) {
         }
 
     var authToken: String?
-        get() = prefs.getString(KEY_AUTH_TOKEN, null)?.takeIf { it.isNotBlank() }
+        get() = SecretStore.getSecret(prefs, KEY_AUTH_TOKEN)
         set(value) {
-            if (value.isNullOrBlank()) {
-                prefs.edit().remove(KEY_AUTH_TOKEN).apply()
-            } else {
-                prefs.edit().putString(KEY_AUTH_TOKEN, value.trim()).apply()
-            }
+            SecretStore.putSecret(prefs, KEY_AUTH_TOKEN, value?.trim())
         }
 
     var projectorUuid: String?
-        get() = prefs.getString(KEY_PROJECTOR_UUID, null)?.takeIf { it.isNotBlank() }
+        get() = SecretStore.getSecret(prefs, KEY_PROJECTOR_UUID)
         set(value) {
-            if (value.isNullOrBlank()) {
-                prefs.edit().remove(KEY_PROJECTOR_UUID).apply()
-            } else {
-                prefs.edit().putString(KEY_PROJECTOR_UUID, value.trim()).apply()
-            }
+            SecretStore.putSecret(prefs, KEY_PROJECTOR_UUID, value?.trim())
+        }
+
+    var certFingerprint: String?
+        get() = SecretStore.getSecret(prefs, KEY_CERT_FINGERPRINT)
+        set(value) {
+            SecretStore.putSecret(prefs, KEY_CERT_FINGERPRINT, value?.trim()?.lowercase())
         }
 
     companion object {
         private const val KEY_PROJECTOR_IP = "projector_ip"
         private const val KEY_AUTH_TOKEN = "auth_token"
         private const val KEY_PROJECTOR_UUID = "projector_uuid"
+        private const val KEY_CERT_FINGERPRINT = "cert_fingerprint"
     }
 }

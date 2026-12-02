@@ -10,6 +10,7 @@ import android.provider.Settings
 import com.projcast.tv.youtube.PublicLoungeStatus
 import kotlinx.serialization.Serializable
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 
 @Serializable
@@ -41,6 +42,12 @@ data class InstalledPackageStatus(
 data class NetworkSnapshot(
     val ipv4Address: String?,
     val interfaceSummary: List<String>
+)
+
+data class ActiveLanInterface(
+    val name: String,
+    val ipv4Address: String,
+    val prefixLength: Int
 )
 
 @Serializable
@@ -90,6 +97,10 @@ object HardwareProbe {
         "video/x-vnd.on2.vp9",
         "video/av01"
     )
+
+    private val cachedHardwareVideoDecoders: List<VideoDecoderInfo> by lazy {
+        scanHardwareVideoDecoders()
+    }
 
     fun collect(
         context: Context,
@@ -155,7 +166,9 @@ object HardwareProbe {
         }
     }
 
-    private fun collectHardwareVideoDecoders(): List<VideoDecoderInfo> {
+    private fun collectHardwareVideoDecoders(): List<VideoDecoderInfo> = cachedHardwareVideoDecoders
+
+    private fun scanHardwareVideoDecoders(): List<VideoDecoderInfo> {
         val result = mutableListOf<VideoDecoderInfo>()
         val codecs = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
         for (codec in codecs) {
@@ -197,6 +210,102 @@ object HardwareProbe {
         return !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.")
     }
 
+    internal fun isAllowedLanInterfaceName(name: String): Boolean {
+        val lower = name.trim().lowercase()
+        if (lower.isEmpty()) return false
+        val blockedPrefixes = listOf(
+            "tun", "tap", "ppp", "wg", "tailscale", "utun",
+            "rmnet", "ccmni", "pdp", "clat", "v4-", "dummy", "sit", "ip6tnl", "lo"
+        )
+        if (blockedPrefixes.any { lower.startsWith(it) }) return false
+        val allowedPrefixes = listOf("wlan", "eth", "en", "ap", "swlan", "rndis", "usb")
+        return allowedPrefixes.any { lower.startsWith(it) }
+    }
+
+    fun collectLanInterfaces(): List<ActiveLanInterface> {
+        val result = mutableListOf<ActiveLanInterface>()
+        val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList().orEmpty() }
+            .getOrDefault(emptyList())
+
+        for (iface in interfaces) {
+            if (!isAllowedLanInterfaceName(iface.name)) continue
+            val up = runCatching { iface.isUp && !iface.isLoopback }.getOrDefault(false)
+            if (!up) continue
+            for (ifAddr in iface.interfaceAddresses) {
+                val addr = ifAddr.address as? Inet4Address ?: continue
+                if (addr.isLoopbackAddress || addr.isLinkLocalAddress) continue
+                val ip = addr.hostAddress ?: continue
+                if (!ServerSecurity.isPrivateOrLoopbackIp(ip)) continue
+                val prefix = ifAddr.networkPrefixLength.toInt()
+                if (prefix !in 8..32) continue
+                result += ActiveLanInterface(
+                    name = iface.name,
+                    ipv4Address = ip,
+                    prefixLength = prefix
+                )
+            }
+        }
+        return result
+    }
+
+    fun isIpInSubnet(remoteIp: String?, interfaceIp: String, prefixLength: Int): Boolean {
+        if (prefixLength !in 8..32) return false
+        val cleanRemote = normalizeIpLiteral(remoteIp) ?: return false
+        if (!ServerSecurity.isPrivateOrLoopbackIp(cleanRemote) ||
+            !ServerSecurity.isPrivateOrLoopbackIp(interfaceIp)
+        ) {
+            return false
+        }
+        val remoteAddr = runCatching { InetAddress.getByName(cleanRemote) as? Inet4Address }.getOrNull()
+            ?: return false
+        val ifaceAddr = runCatching { InetAddress.getByName(interfaceIp) as? Inet4Address }.getOrNull()
+            ?: return false
+        val mask = -1 shl (32 - prefixLength)
+        return (ipv4ToInt(remoteAddr) and mask) == (ipv4ToInt(ifaceAddr) and mask)
+    }
+
+    fun isLocalSubnetOrLoopback(remoteIp: String?, interfaces: List<ActiveLanInterface>): Boolean {
+        val cleanRemote = normalizeIpLiteral(remoteIp) ?: return false
+        if (!ServerSecurity.isPrivateOrLoopbackIp(cleanRemote)) return false
+        val addr = runCatching { InetAddress.getByName(cleanRemote) }.getOrNull() ?: return false
+        if (addr.isLoopbackAddress) return true
+        if (addr !is Inet4Address) return false
+        return interfaces.any { iface ->
+            isIpInSubnet(cleanRemote, iface.ipv4Address, iface.prefixLength)
+        }
+    }
+
+    fun isLoopbackAddressLiteral(rawIp: String?): Boolean {
+        val clean = normalizeIpLiteral(rawIp) ?: return false
+        if (!ServerSecurity.isPrivateOrLoopbackIp(clean)) return false
+        val addr = runCatching { InetAddress.getByName(clean) }.getOrNull() ?: return false
+        return addr.isLoopbackAddress
+    }
+
+    private fun normalizeIpLiteral(rawIp: String?): String? {
+        var clean = rawIp?.trim()?.lowercase() ?: return null
+        if (clean.isEmpty()) return null
+        if (clean.startsWith("[") && clean.endsWith("]")) {
+            clean = clean.substring(1, clean.length - 1)
+        }
+        val zoneIdx = clean.indexOf('%')
+        if (zoneIdx >= 0) {
+            clean = clean.substring(0, zoneIdx)
+        }
+        if (clean.startsWith("::ffff:")) {
+            clean = clean.removePrefix("::ffff:")
+        }
+        return clean.takeIf { it.isNotEmpty() }
+    }
+
+    private fun ipv4ToInt(addr: Inet4Address): Int {
+        val b = addr.address
+        return ((b[0].toInt() and 0xFF) shl 24) or
+            ((b[1].toInt() and 0xFF) shl 16) or
+            ((b[2].toInt() and 0xFF) shl 8) or
+            (b[3].toInt() and 0xFF)
+    }
+
     fun collectNetwork(): NetworkSnapshot {
         val candidates = mutableListOf<Pair<String, String>>()
         val summaries = mutableListOf<String>()
@@ -205,6 +314,7 @@ object HardwareProbe {
             .getOrDefault(emptyList())
 
         for (iface in interfaces) {
+            if (!isAllowedLanInterfaceName(iface.name)) continue
             val up = runCatching { iface.isUp && !iface.isLoopback }.getOrDefault(false)
             if (!up) continue
             val ipv4s = iface.inetAddresses.toList()

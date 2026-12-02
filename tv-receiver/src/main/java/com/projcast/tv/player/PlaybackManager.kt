@@ -82,7 +82,8 @@ class PlaybackManager(
         .followRedirects(true)
         .followSslRedirects(false)
         .dns(MediaNetworkGuard.safeDns)
-        .addInterceptor(MediaNetworkGuard.strictSchemeInterceptor)
+        .addInterceptor(MediaNetworkGuard.strictMediaInterceptor)
+        .addNetworkInterceptor(MediaNetworkGuard.safeNetworkInterceptor)
         .build()
 
     private val twitchResolver = TwitchStreamResolver(httpClient, prefs)

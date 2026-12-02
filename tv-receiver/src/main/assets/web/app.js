@@ -4,15 +4,64 @@
   let lastState = {};
   let authToken = localStorage.getItem(TOKEN_KEY) || '';
 
-  function bootstrapTokenFromHash() {
-    if (location.hash && location.hash.startsWith('#token=')) {
-      const candidate = decodeURIComponent(location.hash.slice('#token='.length)).trim();
-      if (candidate) {
-        authToken = candidate;
-        localStorage.setItem(TOKEN_KEY, candidate);
-      }
+  function bootstrapCodeFromHash() {
+    if (location.hash && location.hash.length > 1) {
+      const params = new URLSearchParams(location.hash.slice(1));
+      const rawCode = params.get('code') || params.get('pin') || '';
+      const cleanCode = rawCode.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      const fp = (params.get('fp') || '').trim().toLowerCase();
       history.replaceState(null, '', '/');
+      if (cleanCode.length === 8) {
+        return { code: cleanCode, fp };
+      }
     }
+    return null;
+  }
+
+  function bytesToHex(buf) {
+    return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function randomHex(byteLen = 16) {
+    const arr = new Uint8Array(byteLen);
+    crypto.getRandomValues(arr);
+    return bytesToHex(arr);
+  }
+
+  async function computePairingProof(code, spkiHex, serverNonce, clientNonce) {
+    const cleanCode = code.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    const cleanSpki = spkiHex.trim().toLowerCase();
+    const enc = new TextEncoder();
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(cleanCode),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const derivedBits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: enc.encode('projcast-pair-salt-v1:' + cleanSpki),
+        iterations: 100000,
+        hash: 'SHA-256'
+      },
+      keyMaterial,
+      256
+    );
+    const hmacKey = await crypto.subtle.importKey(
+      'raw',
+      derivedBits,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const sig = await crypto.subtle.sign(
+      'HMAC',
+      hmacKey,
+      enc.encode('projcast-pair-v1:' + cleanSpki + ':' + serverNonce + ':' + clientNonce)
+    );
+    return bytesToHex(sig);
   }
 
   function showPairCard(visible, message = '') {
@@ -27,7 +76,7 @@
     }
     const resp = await fetch(url, { ...options, headers });
     if (resp.status === 401) {
-      showPairCard(true, 'Authentication required. Enter the 6-digit PIN from the projector.');
+      showPairCard(true, 'Authentication required. Enter the 8-char code from the projector.');
     }
     return resp;
   }
@@ -74,18 +123,43 @@
     };
   }
 
-  async function submitPair() {
-    const pin = document.getElementById('pinInput').value.trim();
-    if (!pin) return;
+  async function submitPairPin(rawCode, expectedFp = '') {
+    const cleanCode = (rawCode || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    if (cleanCode.length !== 8) {
+      showPairCard(true, 'Enter the 8-character pairing code from the projector.');
+      return;
+    }
     try {
+      const chResp = await fetch('/api/pair/challenge');
+      if (!chResp.ok) {
+        const msg = chResp.status === 403
+          ? 'Open the ProjCast standby screen on the projector to pair.'
+          : (chResp.status === 429 ? 'Too many attempts. Wait 60s.' : 'Pairing challenge failed.');
+        showPairCard(true, msg);
+        return;
+      }
+      const ch = await chResp.json();
+      const serverFp = (ch.certFingerprint || '').trim().toLowerCase();
+      if (!serverFp) {
+        showPairCard(true, 'Projector certificate fingerprint missing.');
+        return;
+      }
+      if (expectedFp && serverFp !== expectedFp.trim().toLowerCase()) {
+        showPairCard(true, 'Security warning: TLS certificate fingerprint mismatch!');
+        return;
+      }
+      const clientNonce = randomHex(16);
+      const proof = await computePairingProof(cleanCode, serverFp, ch.nonce, clientNonce);
       const r = await fetch('/api/pair', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pin })
+        body: JSON.stringify({ nonce: ch.nonce, clientNonce, proof })
       });
       if (!r.ok) {
-        document.getElementById('pairMsg').textContent =
-          r.status === 429 ? 'Too many attempts. Wait 60s.' : 'Invalid PIN.';
+        const msg = r.status === 429
+          ? 'Too many attempts. Wait 60s.'
+          : (r.status === 403 ? 'Open the ProjCast standby screen on the projector to pair.' : 'Invalid pairing code.');
+        showPairCard(true, msg);
         return;
       }
       const data = await r.json();
@@ -96,8 +170,13 @@
       connectWs();
       loadFavs();
     } catch (e) {
-      document.getElementById('pairMsg').textContent = 'Pair failed: ' + e;
+      showPairCard(true, 'Pair failed: ' + e);
     }
+  }
+
+  async function submitPair() {
+    const pin = document.getElementById('pinInput').value.trim();
+    await submitPairPin(pin);
   }
 
   function fmtTime(ms) {
@@ -265,14 +344,24 @@
 
   async function pushUpdate() {
     const input = document.getElementById('apkFile');
+    const codeInput = document.getElementById('otaCodeInput');
     const status = document.getElementById('otaStatus');
+    const otaCode = (codeInput ? codeInput.value : '').trim();
+    if (!otaCode) {
+      status.textContent = 'Enter the one-time OTA code shown on the projector screen.';
+      return;
+    }
     if (!input.files || !input.files.length) {
       status.textContent = 'Select a .apk file first.';
       return;
     }
     const file = input.files[0];
     status.textContent = 'Uploading ' + file.name + '...';
-    const r = await apiFetch('/update', { method: 'POST', body: file });
+    const r = await fetch('/update', {
+      method: 'POST',
+      headers: { 'X-ProjCast-OTA-Token': otaCode },
+      body: file
+    });
     const d = await r.json().catch(() => ({}));
     status.textContent = r.ok
       ? 'Uploaded (' + d.bytes + ' bytes) — confirm Install on projector!'
@@ -324,8 +413,12 @@
     document.getElementById('btnCopyDiag').addEventListener('click', copyDiag);
   }
 
-  bootstrapTokenFromHash();
+  const qrPair = bootstrapCodeFromHash();
   bindEvents();
-  connectWs();
-  loadFavs();
+  if (qrPair) {
+    submitPairPin(qrPair.code, qrPair.fp);
+  } else {
+    connectWs();
+    loadFavs();
+  }
 })();
