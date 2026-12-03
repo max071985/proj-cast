@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
