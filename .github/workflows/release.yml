@@ -47,7 +47,7 @@ jobs:
         env:
           PROJCAST_KEYSTORE_BASE64: ${{ secrets.PROJCAST_KEYSTORE_BASE64 }}
         run: |
-          printf '%s' "$PROJCAST_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/projcast-release.jks"
+          printf '%s' "$PROJCAST_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/projcast-release.jks"
           chmod 600 "$RUNNER_TEMP/projcast-release.jks"
 
       - name: Build signed release APKs
