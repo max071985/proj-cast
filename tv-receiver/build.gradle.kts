@@ -26,8 +26,8 @@ android {
         applicationId = "com.projcast.tv"
         minSdk = 28
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.5.3-hardened"
+        versionCode = 9
+        versionName = "0.5.4-hardened"
     }
 
     signingConfigs {

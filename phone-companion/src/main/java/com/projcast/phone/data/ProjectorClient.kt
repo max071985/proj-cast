@@ -21,6 +21,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -35,9 +36,9 @@ class ProjectorClient(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val twitchChannelRegex = Regex("^[a-z0-9_]{2,25}$")
 
     private val httpClient = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
@@ -71,7 +72,7 @@ class ProjectorClient(context: Context) {
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
-    private val _favorites = MutableStateFlow<List<String>>(emptyList())
+    private val _favorites = MutableStateFlow(prefs.favoriteChannels)
     val favorites: StateFlow<List<String>> = _favorites.asStateFlow()
 
     private val _config = MutableStateFlow<ConfigPayload?>(null)
@@ -415,8 +416,20 @@ class ProjectorClient(context: Context) {
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
-                        val list = json.decodeFromString<List<String>>(resp.body?.string().orEmpty())
-                        _favorites.value = list
+                        val remote = json.decodeFromString<List<String>>(resp.body?.string().orEmpty())
+                        val local = prefs.favoriteChannels
+                        val localOnly = local.filterNot { it in remote }
+                        val merged = (remote + localOnly).distinct().take(CompanionPrefs.MAX_FAVORITES)
+                        prefs.favoriteChannels = merged
+                        _favorites.value = merged
+                        for (channel in localOnly) {
+                            val postUrl = buildApiUrl(ip, "api", "favorites") ?: break
+                            val postReqBuilder = authorizedRequest(postUrl) ?: break
+                            val payload = json.encodeToString(FavoriteRequest(channel)).toRequestBody(jsonMediaType)
+                            runCatching {
+                                pinned.newCall(postReqBuilder.post(payload).build()).execute().close()
+                            }
+                        }
                     }
                 }
             }
@@ -424,11 +437,21 @@ class ProjectorClient(context: Context) {
     }
 
     fun addFavorite(channel: String) {
-        val clean = channel.trim().removePrefix("@").lowercase()
-        if (!twitchChannelRegex.matches(clean)) {
+        val clean = normalizeTwitchChannel(channel)
+        if (clean == null) {
             _snackbarMessage.tryEmit("Enter a valid Twitch channel name (2-25 letters/digits/_)")
             return
         }
+        val current = _favorites.value
+        if (clean !in current && current.size >= CompanionPrefs.MAX_FAVORITES) {
+            _snackbarMessage.tryEmit("Maximum ${CompanionPrefs.MAX_FAVORITES} favorites reached")
+            return
+        }
+        val updatedLocal = (current + clean).distinct().take(CompanionPrefs.MAX_FAVORITES)
+        prefs.favoriteChannels = updatedLocal
+        _favorites.value = updatedLocal
+        _snackbarMessage.tryEmit("Saved $clean")
+
         val ip = _projectorIp.value ?: return
         val pinned = getPinnedClient() ?: return
         val url = buildApiUrl(ip, "api", "favorites") ?: return
@@ -441,8 +464,10 @@ class ProjectorClient(context: Context) {
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
-                        _favorites.value = json.decodeFromString(resp.body?.string().orEmpty())
-                        _snackbarMessage.tryEmit("Saved $clean")
+                        val remote = json.decodeFromString<List<String>>(resp.body?.string().orEmpty())
+                        val merged = (remote + _favorites.value).distinct().take(CompanionPrefs.MAX_FAVORITES)
+                        prefs.favoriteChannels = merged
+                        _favorites.value = merged
                     }
                 }
             }
@@ -450,9 +475,14 @@ class ProjectorClient(context: Context) {
     }
 
     fun removeFavorite(channel: String) {
+        val clean = normalizeTwitchChannel(channel) ?: channel.trim().lowercase()
+        val updatedLocal = _favorites.value.filterNot { it == clean }
+        prefs.favoriteChannels = updatedLocal
+        _favorites.value = updatedLocal
+
         val ip = _projectorIp.value ?: return
         val pinned = getPinnedClient() ?: return
-        val url = buildApiUrl(ip, "api", "favorites", channel) ?: return
+        val url = buildApiUrl(ip, "api", "favorites", clean) ?: return
         val reqBuilder = authorizedRequest(url) ?: return
         scope.launch {
             val req = reqBuilder.delete().build()
@@ -461,7 +491,10 @@ class ProjectorClient(context: Context) {
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
-                        _favorites.value = json.decodeFromString(resp.body?.string().orEmpty())
+                        val remote = json.decodeFromString<List<String>>(resp.body?.string().orEmpty())
+                        val merged = remote.filterNot { it == clean }
+                        prefs.favoriteChannels = merged
+                        _favorites.value = merged
                     }
                 }
             }
@@ -600,5 +633,26 @@ class ProjectorClient(context: Context) {
 
     companion object {
         const val HTTPS_PORT = 8443
+        private val twitchChannelRegex = Regex("^[a-z0-9_]{2,25}$")
+        private val twitchUrlRegex = Regex(
+            """^(?:https?://)?(?:(?:www|m)\.)?twitch\.tv/([a-zA-Z0-9_]{2,25})(?:[/?#].*)?$""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun normalizeTwitchChannel(raw: String): String? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val fromPrefix = if (trimmed.startsWith("twitch:", ignoreCase = true)) {
+                trimmed.substringAfter(':').trim()
+            } else {
+                trimmed
+            }
+            val urlMatch = twitchUrlRegex.matchEntire(fromPrefix)
+            val candidate = (urlMatch?.groupValues?.get(1) ?: fromPrefix)
+                .trim()
+                .removePrefix("@")
+                .lowercase()
+            return candidate.takeIf { twitchChannelRegex.matches(it) }
+        }
     }
 }

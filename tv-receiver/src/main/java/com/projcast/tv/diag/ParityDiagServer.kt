@@ -317,6 +317,7 @@ class ParityDiagServer(
         if (httpServer != null) return
         val tlsBundle = currentTlsBundle()
         httpServer = embeddedServer(Netty, configure = {
+            enableHttp2 = false
             requestReadTimeoutSeconds = 15
             responseWriteTimeoutSeconds = 30
             connector {
@@ -360,6 +361,7 @@ class ParityDiagServer(
                 val lanIps = interfaces.map { it.ipv4Address }
                 val remoteIp = call.request.local.remoteAddress
                 val host = call.request.header(HttpHeaders.Host)
+                    ?: call.request.header(":authority")
                 val origin = call.request.header(HttpHeaders.Origin)
 
                 if (!HardwareProbe.isLocalSubnetOrLoopback(remoteIp, interfaces) ||

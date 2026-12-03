@@ -835,7 +835,11 @@ private fun AddFavoriteDialog(
                 value = channelText,
                 onValueChange = { channelText = it },
                 singleLine = true,
-                placeholder = { Text("Twitch username (e.g. shroud)") },
+                placeholder = { Text("Twitch username or URL (e.g. shroud)") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = {
+                    if (channelText.isNotBlank()) onAdd(channelText)
+                }),
                 modifier = Modifier.fillMaxWidth()
             )
         },
