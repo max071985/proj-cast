@@ -65,6 +65,9 @@ class MainActivity : AppCompatActivity() {
         prefs = runtime.prefs
         playbackManager = runtime.playbackManager
 
+        val (appVer, appCode) = getAppVersionPair()
+        binding.tvVersionLabel.text = "v$appVer ($appCode)"
+
         binding.btnQualityToggle.setOnClickListener {
             val next = if (prefs.maxHeight <= 720) 1080 else 720
             playbackManager.setMaxHeight(next)
@@ -368,16 +371,7 @@ class MainActivity : AppCompatActivity() {
         val otaRemaining = runtime.diagServer.otaGate.remainingSeconds()
         val otaCode = runtime.diagServer.otaGate.currentCode()
         val tls = runtime.diagServer.currentTlsBundle()
-        val pkgInfo = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
-            } else {
-                @Suppress("DEPRECATION")
-                packageManager.getPackageInfo(packageName, 0)
-            }
-        }.getOrNull()
-        val appVer = pkgInfo?.versionName ?: "?"
-        val appCode = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) } ?: 0L
+        val (appVer, appCode) = getAppVersionPair()
 
         return buildString {
             appendLine("=== DEVICE & RAM ===")
@@ -413,6 +407,20 @@ class MainActivity : AppCompatActivity() {
             appendLine("=== CAST PACKAGES ===")
             append(pkgLines)
         }
+    }
+
+    private fun getAppVersionPair(): Pair<String, Long> {
+        val pkgInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+        }.getOrNull()
+        val appVer = pkgInfo?.versionName ?: "?"
+        val appCode = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) } ?: 0L
+        return appVer to appCode
     }
 
     private fun formatCodecSummary(diag: DeviceDiagnostics): String {
