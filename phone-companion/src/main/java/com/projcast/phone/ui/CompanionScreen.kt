@@ -1,5 +1,7 @@
 package com.projcast.phone.ui
 
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -80,11 +82,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.pm.PackageInfoCompat
 import com.projcast.phone.data.ConfigPayload
 import com.projcast.phone.data.ConnectionStatus
 import com.projcast.phone.data.PlaybackState
@@ -105,6 +109,23 @@ fun CompanionScreen(client: ProjectorClient) {
     val config by client.config.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+    val appVersionLabel = remember(context) {
+        val pkgInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.packageManager.getPackageInfo(
+                    context.packageName,
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageInfo(context.packageName, 0)
+            }
+        }.getOrNull()
+        val ver = pkgInfo?.versionName ?: "?"
+        val code = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) } ?: 0L
+        "v$ver ($code)"
+    }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showAddFavoriteDialog by remember { mutableStateOf(false) }
     var streamInput by remember { mutableStateOf("") }
@@ -152,47 +173,61 @@ fun CompanionScreen(client: ProjectorClient) {
             )
         }
     ) { innerPadding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            NowPlayingCard(
-                state = state,
-                connected = connStatus == ConnectionStatus.CONNECTED,
-                onControl = { action, value -> client.sendControl(action, value) }
-            )
-
-            if (pairingRequired && !projectorIp.isNullOrBlank()) {
-                PairingPinCard(
-                    projectorIp = projectorIp.orEmpty(),
-                    certFingerprint = pendingCertFingerprint,
-                    onPair = { pin -> client.pairWithPin(pin) }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                NowPlayingCard(
+                    state = state,
+                    connected = connStatus == ConnectionStatus.CONNECTED,
+                    onControl = { action, value -> client.sendControl(action, value) }
                 )
+
+                if (pairingRequired && !projectorIp.isNullOrBlank()) {
+                    PairingPinCard(
+                        projectorIp = projectorIp.orEmpty(),
+                        certFingerprint = pendingCertFingerprint,
+                        onPair = { pin -> client.pairWithPin(pin) }
+                    )
+                }
+
+                CastStreamCard(
+                    input = streamInput,
+                    onInputChange = { streamInput = it },
+                    onCast = {
+                        if (streamInput.isNotBlank()) {
+                            client.queueOrPlay(streamInput)
+                            streamInput = ""
+                        }
+                    }
+                )
+
+                FavoritesCard(
+                    favorites = favorites,
+                    onPlayFavorite = { channel -> client.queueOrPlay("twitch:$channel") },
+                    onRemoveFavorite = { channel -> client.removeFavorite(channel) },
+                    onOpenAddDialog = { showAddFavoriteDialog = true }
+                )
+
+                Spacer(modifier = Modifier.height(24.dp))
             }
 
-            CastStreamCard(
-                input = streamInput,
-                onInputChange = { streamInput = it },
-                onCast = {
-                    if (streamInput.isNotBlank()) {
-                        client.queueOrPlay(streamInput)
-                        streamInput = ""
-                    }
-                }
+            Text(
+                text = appVersionLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
             )
-
-            FavoritesCard(
-                favorites = favorites,
-                onPlayFavorite = { channel -> client.queueOrPlay("twitch:$channel") },
-                onRemoveFavorite = { channel -> client.removeFavorite(channel) },
-                onOpenAddDialog = { showAddFavoriteDialog = true }
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
         }
     }
 
@@ -239,6 +274,7 @@ fun CompanionScreen(client: ProjectorClient) {
             currentIp = projectorIp.orEmpty(),
             pairingRequired = pairingRequired,
             config = config,
+            appVersionLabel = appVersionLabel,
             onDismiss = { showSettingsSheet = false },
             onScanLan = {
                 client.discoverAndConnect()
@@ -836,6 +872,7 @@ private fun SettingsBottomSheet(
     currentIp: String,
     pairingRequired: Boolean,
     config: ConfigPayload?,
+    appVersionLabel: String,
     onDismiss: () -> Unit,
     onScanLan: () -> Unit,
     onConnectManualIp: (String) -> Unit,
@@ -858,11 +895,23 @@ private fun SettingsBottomSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text(
-                text = "Projector & Stream Settings",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Projector & Stream Settings",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = appVersionLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
 
             OutlinedTextField(
                 value = ipText,
