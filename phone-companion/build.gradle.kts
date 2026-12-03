@@ -27,8 +27,8 @@ android {
         applicationId = "com.projcast.phone"
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.5.2"
+        versionCode = 3
+        versionName = "0.5.3"
     }
 
     signingConfigs {

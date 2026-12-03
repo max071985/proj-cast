@@ -76,6 +76,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,9 +92,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.pm.PackageInfoCompat
 import com.projcast.phone.data.ConfigPayload
 import com.projcast.phone.data.ConnectionStatus
+import com.projcast.phone.data.PhoneReleaseUpdater
+import com.projcast.phone.data.PhoneUpdateCheckResult
 import com.projcast.phone.data.PlaybackState
 import com.projcast.phone.data.ProjectorClient
 import com.projcast.phone.data.ProjectorTls
+import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -109,6 +113,7 @@ fun CompanionScreen(client: ProjectorClient) {
     val config by client.config.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
+    val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
     val appVersionLabel = remember(context) {
         val pkgInfo = runCatching {
@@ -129,6 +134,7 @@ fun CompanionScreen(client: ProjectorClient) {
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showAddFavoriteDialog by remember { mutableStateOf(false) }
     var streamInput by remember { mutableStateOf("") }
+    var updateBusyLabel by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         client.snackbarMessage.collect { msg ->
@@ -275,6 +281,7 @@ fun CompanionScreen(client: ProjectorClient) {
             pairingRequired = pairingRequired,
             config = config,
             appVersionLabel = appVersionLabel,
+            updateBusyLabel = updateBusyLabel,
             onDismiss = { showSettingsSheet = false },
             onScanLan = {
                 client.discoverAndConnect()
@@ -288,6 +295,43 @@ fun CompanionScreen(client: ProjectorClient) {
             },
             onUnpair = {
                 client.unpair()
+            },
+            onCheckForUpdates = {
+                if (updateBusyLabel != null) return@SettingsBottomSheet
+                coroutineScope.launch {
+                    updateBusyLabel = "Checking..."
+                    try {
+                        when (val res = PhoneReleaseUpdater.checkLatestRelease(context)) {
+                            is PhoneUpdateCheckResult.UpToDate -> {
+                                snackbarHostState.showSnackbar("Already up to date (${res.currentVersion})")
+                            }
+                            is PhoneUpdateCheckResult.Error -> {
+                                snackbarHostState.showSnackbar("Update check failed: ${res.message}")
+                            }
+                            is PhoneUpdateCheckResult.UpdateAvailable -> {
+                                if (!context.packageManager.canRequestPackageInstalls()) {
+                                    PhoneReleaseUpdater.openUnknownAppSourcesSettings(context)
+                                    snackbarHostState.showSnackbar(
+                                        "Update ${res.latestTag} found — allow Install unknown apps, then tap Check for Updates again"
+                                    )
+                                } else {
+                                    updateBusyLabel = "Downloading..."
+                                    val dl = PhoneReleaseUpdater.downloadAndVerifyUpdate(context, res)
+                                    if (dl.success && dl.file != null) {
+                                        snackbarHostState.showSnackbar("Installing ${res.latestTag}...")
+                                        PhoneReleaseUpdater.triggerInstall(context, dl.file)
+                                    } else {
+                                        snackbarHostState.showSnackbar(
+                                            "Update failed: ${dl.error ?: "Unknown error"}"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        updateBusyLabel = null
+                    }
+                }
             },
             onSaveConfig = { updated ->
                 client.saveConfig(updated)
@@ -873,11 +917,13 @@ private fun SettingsBottomSheet(
     pairingRequired: Boolean,
     config: ConfigPayload?,
     appVersionLabel: String,
+    updateBusyLabel: String?,
     onDismiss: () -> Unit,
     onScanLan: () -> Unit,
     onConnectManualIp: (String) -> Unit,
     onPairWithPin: (String) -> Unit,
     onUnpair: () -> Unit,
+    onCheckForUpdates: () -> Unit,
     onSaveConfig: (ConfigPayload) -> Unit
 ) {
     var ipText by remember(currentIp) { mutableStateOf(currentIp) }
@@ -891,6 +937,7 @@ private fun SettingsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -1045,6 +1092,14 @@ private fun SettingsBottomSheet(
                 ) {
                     Text("Save Stream Settings")
                 }
+            }
+
+            OutlinedButton(
+                onClick = onCheckForUpdates,
+                enabled = updateBusyLabel == null,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(updateBusyLabel ?: "Check for Updates")
             }
         }
     }
