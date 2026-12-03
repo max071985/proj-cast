@@ -18,6 +18,14 @@
 -dontwarn javax.script.**
 -dontwarn jdk.dynalink.**
 
+# Netty (ReflectiveChannelFactory, Atomic*FieldUpdater, and handler reflection)
+-keep class io.netty.** { *; }
+-keep interface io.netty.** { *; }
+
+# Ktor (ServiceLoader and server engine reflection)
+-keep class io.ktor.** { *; }
+-keep interface io.ktor.** { *; }
+
 -dontwarn io.ktor.**
 -dontwarn io.netty.**
 -dontwarn kotlinx.atomicfu.**
