@@ -5,212 +5,535 @@
     android:layout_height="match_parent"
     android:background="#0C1118">
 
-    <!-- Standby / QR / Diagnostics Screen -->
-    <LinearLayout
+    <!-- Standby Container (Onboarding when unpaired, Diagnostics when paired, + Focus QR Overlay) -->
+    <FrameLayout
         android:id="@+id/layoutStandby"
         android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:orientation="vertical"
-        android:padding="20dp">
+        android:layout_height="match_parent">
 
+        <!-- Streamlined Onboarding / Pairing Screen (shown when no devices are paired) -->
         <LinearLayout
+            android:id="@+id/layoutOnboarding"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingBottom="12dp">
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:padding="28dp">
 
             <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
                 android:layout_weight="1"
-                android:orientation="vertical">
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-                <TextView
-                    android:layout_width="wrap_content"
+                <!-- Left column: Title, Pairing Code, Essential Info -->
+                <LinearLayout
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:text="ProjCast — Ready to Cast"
-                    android:textColor="#58A6FF"
-                    android:textSize="22sp"
-                    android:textStyle="bold" />
+                    android:layout_marginEnd="28dp"
+                    android:layout_weight="1.15"
+                    android:orientation="vertical">
 
-                <TextView
-                    android:id="@+id/tvEndpointUrl"
-                    android:layout_width="wrap_content"
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="ProjCast — Pair Your Phone"
+                        android:textColor="#58A6FF"
+                        android:textSize="28sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="Open the ProjCast app on your phone and scan the QR code, or enter the pairing code below."
+                        android:textColor="#CBD5E1"
+                        android:textSize="15sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="18dp"
+                        android:background="@drawable/bg_tv_card"
+                        android:orientation="vertical"
+                        android:padding="18dp">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:letterSpacing="0.08"
+                            android:text="PAIRING CODE"
+                            android:textColor="#94A3B8"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvOnboardingCode"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:fontFamily="monospace"
+                            android:letterSpacing="0.1"
+                            android:text="---- ----"
+                            android:textColor="#FFFFFF"
+                            android:textSize="36sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvOnboardingCodeHint"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:text="Rotates every 10 minutes"
+                            android:textColor="#94A3B8"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:background="@drawable/bg_tv_card"
+                        android:orientation="vertical"
+                        android:padding="16dp">
+
+                        <TextView
+                            android:id="@+id/tvOnboardingDetails"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:lineSpacingExtra="4dp"
+                            android:text="IPv4    : detecting...\nSPKI    : ...\nYouTube : ...\nVersion : ..."
+                            android:textColor="#E2E8F0"
+                            android:textSize="14sp" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <!-- Right column: QR Code -->
+                <LinearLayout
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:text="Web Remote: detecting..."
-                    android:textColor="#E2E8F0"
-                    android:textSize="15sp" />
+                    android:layout_weight="0.85"
+                    android:gravity="center"
+                    android:orientation="vertical">
+
+                    <FrameLayout
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:background="@drawable/bg_tv_qr_frame"
+                        android:padding="14dp">
+
+                        <ImageView
+                            android:id="@+id/ivOnboardingQr"
+                            android:layout_width="250dp"
+                            android:layout_height="250dp"
+                            android:clickable="true"
+                            android:contentDescription="Pairing QR Code"
+                            android:focusable="true" />
+                    </FrameLayout>
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:text="Scan in the ProjCast phone app"
+                        android:textColor="#94A3B8"
+                        android:textSize="14sp" />
+                </LinearLayout>
             </LinearLayout>
 
-            <ImageView
-                android:id="@+id/ivQrCode"
-                android:layout_width="112dp"
-                android:layout_height="112dp"
-                android:background="#FFFFFF"
-                android:contentDescription="QR Code for Web Remote"
-                android:padding="4dp" />
-        </LinearLayout>
+            <!-- Onboarding Bottom Action Bar -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1"
-            android:orientation="horizontal">
+                <Button
+                    android:id="@+id/btnOnboardingFocusQr"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="14dp"
+                    android:text="Focus QR"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
 
-            <ScrollView
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginEnd="10dp"
-                android:layout_weight="1"
-                android:background="#131B26"
-                android:padding="14dp">
+                <Button
+                    android:id="@+id/btnOnboardingRefresh"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="14dp"
+                    android:text="Refresh"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnOnboardingCheckUpdate"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="14dp"
+                    android:text="Check Update"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnOnboardingDialToggle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="14dp"
+                    android:text="DIAL: ON"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
 
                 <TextView
-                    android:id="@+id/tvSystemSummary"
-                    android:layout_width="match_parent"
+                    android:id="@+id/tvOnboardingVersionLabel"
+                    android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="monospace"
-                    android:lineSpacingExtra="3dp"
-                    android:text="Probing hardware..."
-                    android:textColor="#E2E8F0"
+                    android:text=""
+                    android:textColor="#94A3B8"
                     android:textSize="13sp" />
-            </ScrollView>
-
-            <ScrollView
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_marginStart="10dp"
-                android:layout_weight="1"
-                android:background="#131B26"
-                android:padding="14dp">
-
-                <TextView
-                    android:id="@+id/tvCodecSummary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:fontFamily="monospace"
-                    android:lineSpacingExtra="3dp"
-                    android:text="Scanning MediaCodec..."
-                    android:textColor="#CBD5E1"
-                    android:textSize="13sp" />
-            </ScrollView>
+            </LinearLayout>
         </LinearLayout>
 
+        <!-- Paired Status & Diagnostics Screen (shown after at least 1 device is paired) -->
         <LinearLayout
+            android:id="@+id/layoutPairedStatus"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:padding="20dp"
+            android:visibility="gone">
 
-            <Button
-                android:id="@+id/btnQualityToggle"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_tv_button"
-                android:focusable="true"
-                android:paddingHorizontal="12dp"
-                android:text="Cap: 1080p"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp" />
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingBottom="12dp">
 
-            <Button
-                android:id="@+id/btnAllowUpdates"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_tv_button"
-                android:focusable="true"
-                android:paddingHorizontal="12dp"
-                android:text="Allow Updates"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp" />
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
 
-            <Button
-                android:id="@+id/btnCheckUpdate"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_tv_button"
-                android:focusable="true"
-                android:paddingHorizontal="12dp"
-                android:text="Check Update"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp" />
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="ProjCast — Ready to Cast"
+                        android:textColor="#58A6FF"
+                        android:textSize="22sp"
+                        android:textStyle="bold" />
 
-            <Button
-                android:id="@+id/btnDevOptions"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_tv_button"
-                android:focusable="true"
-                android:paddingHorizontal="12dp"
-                android:text="Dev Options"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp" />
+                    <TextView
+                        android:id="@+id/tvEndpointUrl"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp"
+                        android:text="Web Remote: detecting..."
+                        android:textColor="#E2E8F0"
+                        android:textSize="15sp" />
+                </LinearLayout>
 
-            <Button
-                android:id="@+id/btnRefresh"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_tv_button"
-                android:focusable="true"
-                android:paddingHorizontal="12dp"
-                android:text="Refresh"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp" />
+                <ImageView
+                    android:id="@+id/ivQrCode"
+                    android:layout_width="112dp"
+                    android:layout_height="112dp"
+                    android:background="#FFFFFF"
+                    android:clickable="true"
+                    android:contentDescription="Pairing QR Code"
+                    android:focusable="true"
+                    android:padding="4dp" />
+            </LinearLayout>
 
-            <Button
-                android:id="@+id/btnDialToggle"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_tv_button"
-                android:focusable="true"
-                android:paddingHorizontal="12dp"
-                android:text="DIAL: ON"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp" />
-
-            <Button
-                android:id="@+id/btnResetPairing"
-                android:layout_width="wrap_content"
-                android:layout_height="44dp"
-                android:background="@drawable/bg_tv_button"
-                android:focusable="true"
-                android:paddingHorizontal="12dp"
-                android:text="Reset Pairing"
-                android:textAllCaps="false"
-                android:textColor="#FFFFFF"
-                android:textSize="14sp" />
-
-            <Space
-                android:layout_width="0dp"
+            <LinearLayout
+                android:layout_width="match_parent"
                 android:layout_height="0dp"
-                android:layout_weight="1" />
+                android:layout_weight="1"
+                android:orientation="horizontal">
 
-            <TextView
-                android:id="@+id/tvVersionLabel"
+                <ScrollView
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginEnd="10dp"
+                    android:layout_weight="1"
+                    android:background="#131B26"
+                    android:padding="14dp">
+
+                    <TextView
+                        android:id="@+id/tvSystemSummary"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:lineSpacingExtra="3dp"
+                        android:text="Probing hardware..."
+                        android:textColor="#E2E8F0"
+                        android:textSize="13sp" />
+                </ScrollView>
+
+                <ScrollView
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_marginStart="10dp"
+                    android:layout_weight="1"
+                    android:background="#131B26"
+                    android:padding="14dp">
+
+                    <TextView
+                        android:id="@+id/tvCodecSummary"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:fontFamily="monospace"
+                        android:lineSpacingExtra="3dp"
+                        android:text="Scanning MediaCodec..."
+                        android:textColor="#CBD5E1"
+                        android:textSize="13sp" />
+                </ScrollView>
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnQualityToggle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:text="Cap: 1080p"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnAllowUpdates"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:text="Allow Updates"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnCheckUpdate"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:text="Check Update"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnDevOptions"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:text="Dev Options"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnRefresh"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:text="Refresh"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnFocusQr"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:text="Focus QR"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnDialToggle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:text="DIAL: ON"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnResetPairing"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="12dp"
+                    android:text="Reset Pairing"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Space
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:layout_weight="1" />
+
+                <TextView
+                    android:id="@+id/tvVersionLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="bottom"
+                    android:fontFamily="monospace"
+                    android:text=""
+                    android:textColor="#94A3B8"
+                    android:textSize="13sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- QR Focus Mode Overlay Popup -->
+        <FrameLayout
+            android:id="@+id/layoutQrFocusOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="#E606090F"
+            android:clickable="true"
+            android:focusable="true"
+            android:visibility="gone">
+
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_gravity="bottom"
-                android:fontFamily="monospace"
-                android:text=""
-                android:textColor="#94A3B8"
-                android:textSize="13sp" />
-        </LinearLayout>
-    </LinearLayout>
+                android:layout_gravity="center"
+                android:background="@drawable/bg_tv_card"
+                android:clickable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="28dp">
+
+                <FrameLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_tv_qr_frame"
+                    android:padding="16dp">
+
+                    <ImageView
+                        android:id="@+id/ivFocusQr"
+                        android:layout_width="340dp"
+                        android:layout_height="340dp"
+                        android:contentDescription="Focused Pairing QR Code" />
+                </FrameLayout>
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="28dp"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Scan with ProjCast App"
+                        android:textColor="#58A6FF"
+                        android:textSize="24sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvFocusCode"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:fontFamily="monospace"
+                        android:letterSpacing="0.1"
+                        android:text="---- ----"
+                        android:textColor="#FFFFFF"
+                        android:textSize="36sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvFocusMeta"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="10dp"
+                        android:fontFamily="monospace"
+                        android:lineSpacingExtra="4dp"
+                        android:text="IPv4 : detecting...\nSPKI : ..."
+                        android:textColor="#CBD5E1"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:text="Press Back or Close to exit focus mode"
+                        android:textColor="#94A3B8"
+                        android:textSize="13sp" />
+
+                    <Button
+                        android:id="@+id/btnCloseFocusQr"
+                        android:layout_width="wrap_content"
+                        android:layout_height="46dp"
+                        android:layout_marginTop="18dp"
+                        android:background="@drawable/bg_tv_button"
+                        android:focusable="true"
+                        android:paddingHorizontal="24dp"
+                        android:text="Close"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="15sp" />
+                </LinearLayout>
+            </LinearLayout>
+        </FrameLayout>
+    </FrameLayout>
 
     <!-- Fullscreen Hardware Player Container -->
     <FrameLayout

@@ -6,6 +6,7 @@ import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import com.projcast.phone.data.PairingQrParser
 import com.projcast.phone.data.ProjectorClient
 import com.projcast.phone.data.ShareTextExtractor
 import com.projcast.phone.ui.CompanionScreen
@@ -54,9 +55,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-        val target = ShareTextExtractor.extractCastTarget(sharedText) ?: return
-        client.stageSharedTarget(target)
+        when (intent?.action) {
+            Intent.ACTION_SEND -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                val target = ShareTextExtractor.extractCastTarget(sharedText) ?: return
+                client.stageSharedTarget(target)
+            }
+            Intent.ACTION_VIEW -> {
+                val payload = PairingQrParser.parse(intent.dataString) ?: return
+                if (client.pairingRequired.value) {
+                    client.pairWithQr(payload)
+                }
+            }
+        }
     }
 }

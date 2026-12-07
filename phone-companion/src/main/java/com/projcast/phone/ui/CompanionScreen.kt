@@ -1,7 +1,10 @@
 package com.projcast.phone.ui
 
+import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Settings
@@ -89,6 +93,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.core.content.pm.PackageInfoCompat
 import com.projcast.phone.data.ConfigPayload
 import com.projcast.phone.data.ConnectionStatus
@@ -108,6 +113,7 @@ fun CompanionScreen(client: ProjectorClient) {
     val connStatus by client.connectionStatus.collectAsState()
     val pairingRequired by client.pairingRequired.collectAsState()
     val pendingCertFingerprint by client.pendingCertFingerprint.collectAsState()
+    val isPairing by client.isPairing.collectAsState()
     val pendingShareTarget by client.pendingShareTarget.collectAsState()
     val state by client.playbackState.collectAsState()
     val volumePercent by client.uiVolumePercent.collectAsState()
@@ -135,8 +141,73 @@ fun CompanionScreen(client: ProjectorClient) {
     }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showAddFavoriteDialog by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
     var streamInput by remember { mutableStateOf("") }
     var updateBusyLabel by remember { mutableStateOf<String?>(null) }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showQrScanner = true
+        } else {
+            coroutineScope.launch {
+                snackbarHostState.showSnackbar(
+                    "Camera permission is required to scan the QR code — or enter the pairing code manually."
+                )
+            }
+        }
+    }
+
+    fun openQrScanner() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            showQrScanner = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    fun triggerAppUpdateCheck() {
+        if (updateBusyLabel != null) return
+        coroutineScope.launch {
+            updateBusyLabel = "Checking..."
+            try {
+                when (val res = PhoneReleaseUpdater.checkLatestRelease(context)) {
+                    is PhoneUpdateCheckResult.UpToDate -> {
+                        snackbarHostState.showSnackbar("Already up to date (${res.currentVersion})")
+                    }
+                    is PhoneUpdateCheckResult.Error -> {
+                        snackbarHostState.showSnackbar("Update check failed: ${res.message}")
+                    }
+                    is PhoneUpdateCheckResult.UpdateAvailable -> {
+                        if (!context.packageManager.canRequestPackageInstalls()) {
+                            PhoneReleaseUpdater.openUnknownAppSourcesSettings(context)
+                            snackbarHostState.showSnackbar(
+                                "Update ${res.latestTag} found — allow Install unknown apps, then tap Check for Updates again"
+                            )
+                        } else {
+                            updateBusyLabel = "Downloading..."
+                            val dl = PhoneReleaseUpdater.downloadAndVerifyUpdate(context, res)
+                            if (dl.success && dl.file != null) {
+                                snackbarHostState.showSnackbar("Installing ${res.latestTag}...")
+                                PhoneReleaseUpdater.triggerInstall(context, dl.file)
+                            } else {
+                                snackbarHostState.showSnackbar(
+                                    "Update failed: ${dl.error ?: "Unknown error"}"
+                                )
+                            }
+                        }
+                    }
+                }
+            } finally {
+                updateBusyLabel = null
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         client.snackbarMessage.collect { msg ->
@@ -193,40 +264,46 @@ fun CompanionScreen(client: ProjectorClient) {
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
-                NowPlayingCard(
-                    state = state,
-                    volumePercent = volumePercent,
-                    connected = connStatus == ConnectionStatus.CONNECTED,
-                    onControl = { action, value -> client.sendControl(action, value) },
-                    onVolumeDrag = { client.onVolumeDrag(it) },
-                    onVolumeCommit = { client.onVolumeCommit(it) }
-                )
-
-                if (pairingRequired && !projectorIp.isNullOrBlank()) {
-                    PairingPinCard(
-                        projectorIp = projectorIp.orEmpty(),
+                if (pairingRequired) {
+                    PairingOnboardingScreen(
+                        projectorIp = projectorIp,
+                        connStatus = connStatus,
                         certFingerprint = pendingCertFingerprint,
-                        onPair = { pin -> client.pairWithPin(pin) }
+                        isPairing = isPairing,
+                        updateBusyLabel = updateBusyLabel,
+                        onScanQr = { openQrScanner() },
+                        onScanLan = { client.discoverAndConnect() },
+                        onPairManual = { ip, pin -> client.pairWithIpAndPin(ip, pin) },
+                        onCheckForUpdates = { triggerAppUpdateCheck() }
+                    )
+                } else {
+                    NowPlayingCard(
+                        state = state,
+                        volumePercent = volumePercent,
+                        connected = connStatus == ConnectionStatus.CONNECTED,
+                        onControl = { action, value -> client.sendControl(action, value) },
+                        onVolumeDrag = { client.onVolumeDrag(it) },
+                        onVolumeCommit = { client.onVolumeCommit(it) }
+                    )
+
+                    CastStreamCard(
+                        input = streamInput,
+                        onInputChange = { streamInput = it },
+                        onCast = {
+                            if (streamInput.isNotBlank()) {
+                                client.queueOrPlay(streamInput)
+                                streamInput = ""
+                            }
+                        }
+                    )
+
+                    FavoritesCard(
+                        favorites = favorites,
+                        onPlayFavorite = { channel -> client.queueOrPlay("twitch:$channel") },
+                        onRemoveFavorite = { channel -> client.removeFavorite(channel) },
+                        onOpenAddDialog = { showAddFavoriteDialog = true }
                     )
                 }
-
-                CastStreamCard(
-                    input = streamInput,
-                    onInputChange = { streamInput = it },
-                    onCast = {
-                        if (streamInput.isNotBlank()) {
-                            client.queueOrPlay(streamInput)
-                            streamInput = ""
-                        }
-                    }
-                )
-
-                FavoritesCard(
-                    favorites = favorites,
-                    onPlayFavorite = { channel -> client.queueOrPlay("twitch:$channel") },
-                    onRemoveFavorite = { channel -> client.removeFavorite(channel) },
-                    onOpenAddDialog = { showAddFavoriteDialog = true }
-                )
 
                 Spacer(modifier = Modifier.height(24.dp))
             }
@@ -280,6 +357,16 @@ fun CompanionScreen(client: ProjectorClient) {
         )
     }
 
+    if (showQrScanner) {
+        QrScannerOverlay(
+            onDismiss = { showQrScanner = false },
+            onQrScanned = { payload ->
+                showQrScanner = false
+                client.pairWithQr(payload)
+            }
+        )
+    }
+
     if (showSettingsSheet) {
         SettingsBottomSheet(
             currentIp = projectorIp.orEmpty(),
@@ -288,6 +375,10 @@ fun CompanionScreen(client: ProjectorClient) {
             appVersionLabel = appVersionLabel,
             updateBusyLabel = updateBusyLabel,
             onDismiss = { showSettingsSheet = false },
+            onScanQr = {
+                showSettingsSheet = false
+                openQrScanner()
+            },
             onScanLan = {
                 client.discoverAndConnect()
                 showSettingsSheet = false
@@ -301,43 +392,7 @@ fun CompanionScreen(client: ProjectorClient) {
             onUnpair = {
                 client.unpair()
             },
-            onCheckForUpdates = {
-                if (updateBusyLabel != null) return@SettingsBottomSheet
-                coroutineScope.launch {
-                    updateBusyLabel = "Checking..."
-                    try {
-                        when (val res = PhoneReleaseUpdater.checkLatestRelease(context)) {
-                            is PhoneUpdateCheckResult.UpToDate -> {
-                                snackbarHostState.showSnackbar("Already up to date (${res.currentVersion})")
-                            }
-                            is PhoneUpdateCheckResult.Error -> {
-                                snackbarHostState.showSnackbar("Update check failed: ${res.message}")
-                            }
-                            is PhoneUpdateCheckResult.UpdateAvailable -> {
-                                if (!context.packageManager.canRequestPackageInstalls()) {
-                                    PhoneReleaseUpdater.openUnknownAppSourcesSettings(context)
-                                    snackbarHostState.showSnackbar(
-                                        "Update ${res.latestTag} found — allow Install unknown apps, then tap Check for Updates again"
-                                    )
-                                } else {
-                                    updateBusyLabel = "Downloading..."
-                                    val dl = PhoneReleaseUpdater.downloadAndVerifyUpdate(context, res)
-                                    if (dl.success && dl.file != null) {
-                                        snackbarHostState.showSnackbar("Installing ${res.latestTag}...")
-                                        PhoneReleaseUpdater.triggerInstall(context, dl.file)
-                                    } else {
-                                        snackbarHostState.showSnackbar(
-                                            "Update failed: ${dl.error ?: "Unknown error"}"
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    } finally {
-                        updateBusyLabel = null
-                    }
-                }
-            },
+            onCheckForUpdates = { triggerAppUpdateCheck() },
             onSaveConfig = { updated ->
                 client.saveConfig(updated)
             }
@@ -871,56 +926,244 @@ private fun AddFavoriteDialog(
 }
 
 @Composable
-private fun PairingPinCard(
-    projectorIp: String,
+private fun PairingOnboardingScreen(
+    projectorIp: String?,
+    connStatus: ConnectionStatus,
     certFingerprint: String?,
-    onPair: (String) -> Unit
+    isPairing: Boolean,
+    updateBusyLabel: String?,
+    onScanQr: () -> Unit,
+    onScanLan: () -> Unit,
+    onPairManual: (String, String) -> Unit,
+    onCheckForUpdates: () -> Unit
 ) {
+    var ipText by remember(projectorIp) { mutableStateOf(projectorIp.orEmpty()) }
     var pinText by remember { mutableStateOf("") }
-    Card(
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer
-        ),
-        modifier = Modifier.fillMaxWidth()
+    val focusManager = LocalFocusManager.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(
-            modifier = Modifier.padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.size(64.dp)
         ) {
-            Text(
-                text = "Pair with Projector ($projectorIp)",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
-            if (!certFingerprint.isNullOrBlank()) {
-                Text(
-                    text = "SPKI: ${ProjectorTls.formatShortFingerprint(certFingerprint)}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.Tv,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(34.dp)
                 )
             }
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(horizontal = 12.dp)
+        ) {
             Text(
-                text = "Enter the 8-character pairing code shown on the projector standby screen.",
-                style = MaterialTheme.typography.bodySmall,
+                text = "Connect to Your Projector",
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Open ProjCast on your projector, then scan its QR code or enter the pairing code below.",
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            OutlinedTextField(
-                value = pinText,
-                onValueChange = {
-                    pinText = it.uppercase().filter { ch -> ch.isLetterOrDigit() || ch == '-' }.take(9)
-                },
-                singleLine = true,
-                placeholder = { Text("XXXX-XXXX") },
-                modifier = Modifier.fillMaxWidth()
-            )
-            Button(
-                onClick = { onPair(pinText) },
-                enabled = pinText.count { it.isLetterOrDigit() } == 8,
-                modifier = Modifier.fillMaxWidth()
+        }
+
+        // Primary Card: In-App QR Scanner
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Pair Projector")
+                Button(
+                    onClick = onScanQr,
+                    enabled = !isPairing,
+                    shape = RoundedCornerShape(16.dp),
+                    contentPadding = PaddingValues(vertical = 15.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (isPairing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Pairing...", fontWeight = FontWeight.SemiBold)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Scan Projector QR Code", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Text(
+                    text = "Pairs directly inside this app over encrypted LAN — no browser needed.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
+        }
+
+        // Secondary Card: Discovery Status & Manual Pairing
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceContainer
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        when {
+                            connStatus == ConnectionStatus.SEARCHING -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "Searching local Wi-Fi for projector...",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                            !projectorIp.isNullOrBlank() -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFF22C55E))
+                                )
+                                Text(
+                                    text = "Found projector at $projectorIp",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                            else -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xFFF59E0B))
+                                )
+                                Text(
+                                    text = "Projector not found automatically",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                        }
+                    }
+
+                    if (connStatus != ConnectionStatus.SEARCHING) {
+                        FilledTonalButton(
+                            onClick = onScanLan,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Scan LAN")
+                        }
+                    }
+                }
+
+                if (!certFingerprint.isNullOrBlank()) {
+                    Text(
+                        text = "SPKI: ${ProjectorTls.formatShortFingerprint(certFingerprint)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                OutlinedTextField(
+                    value = ipText,
+                    onValueChange = { ipText = it },
+                    label = { Text("Projector IP Address") },
+                    placeholder = { Text("10.0.0.33") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = pinText,
+                    onValueChange = {
+                        pinText = it.uppercase().filter { ch -> ch.isLetterOrDigit() || ch == '-' }.take(9)
+                    },
+                    label = { Text("8-Character Pairing Code") },
+                    placeholder = { Text("XXXX-XXXX") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = {
+                        focusManager.clearFocus()
+                        if (!isPairing && ipText.isNotBlank() && pinText.count { it.isLetterOrDigit() } == 8) {
+                            onPairManual(ipText, pinText)
+                        }
+                    }),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                FilledTonalButton(
+                    onClick = {
+                        focusManager.clearFocus()
+                        onPairManual(ipText, pinText)
+                    },
+                    enabled = !isPairing && ipText.isNotBlank() && pinText.count { it.isLetterOrDigit() } == 8,
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(vertical = 13.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Pair with Code", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        Text(
+            text = "Make sure your phone and projector are on the same Wi-Fi network.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        TextButton(
+            onClick = onCheckForUpdates,
+            enabled = updateBusyLabel == null
+        ) {
+            Text(updateBusyLabel ?: "Check for App Updates")
         }
     }
 }
@@ -934,6 +1177,7 @@ private fun SettingsBottomSheet(
     appVersionLabel: String,
     updateBusyLabel: String?,
     onDismiss: () -> Unit,
+    onScanQr: () -> Unit,
     onScanLan: () -> Unit,
     onConnectManualIp: (String) -> Unit,
     onPairWithPin: (String) -> Unit,
@@ -1004,6 +1248,18 @@ private fun SettingsBottomSheet(
             }
 
             if (pairingRequired) {
+                FilledTonalButton(
+                    onClick = onScanQr,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.QrCodeScanner,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Scan QR to Pair")
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,

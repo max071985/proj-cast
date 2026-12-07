@@ -10,6 +10,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.pm.PackageInfoCompat
@@ -45,6 +46,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var playbackManager: PlaybackManager
 
     private var lastQrUrl: String? = null
+    private var lastOnboardingQrPayload: String? = null
+    private var lastFocusQrPayload: String? = null
+    private var isQrFocusOpen = false
+    private var lastPairedState: Boolean? = null
     private var osdHideJob: Job? = null
     private var lastRenderedStatus: String = PlaybackState.STATUS_IDLE
     private var updateCheckRunning = false
@@ -66,7 +71,21 @@ class MainActivity : AppCompatActivity() {
         playbackManager = runtime.playbackManager
 
         val (appVer, appCode) = getAppVersionPair()
-        binding.tvVersionLabel.text = "v$appVer ($appCode)"
+        val versionText = "v$appVer ($appCode)"
+        binding.tvVersionLabel.text = versionText
+        binding.tvOnboardingVersionLabel.text = versionText
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (isQrFocusOpen) {
+                    closeQrFocus()
+                    return
+                }
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+                isEnabled = true
+            }
+        })
 
         binding.btnQualityToggle.setOnClickListener {
             val next = if (prefs.maxHeight <= 720) 1080 else 720
@@ -75,7 +94,7 @@ class MainActivity : AppCompatActivity() {
         }
         updateQualityButton()
 
-        binding.btnDialToggle.setOnClickListener {
+        val dialToggleClickListener = View.OnClickListener {
             val next = !prefs.dialEnabled
             runtime.setDialEnabled(next)
             updateDialButton()
@@ -86,6 +105,8 @@ class MainActivity : AppCompatActivity() {
                 Toast.LENGTH_SHORT
             ).show()
         }
+        binding.btnDialToggle.setOnClickListener(dialToggleClickListener)
+        binding.btnOnboardingDialToggle.setOnClickListener(dialToggleClickListener)
         updateDialButton()
 
         binding.btnAllowUpdates.setOnClickListener {
@@ -99,67 +120,8 @@ class MainActivity : AppCompatActivity() {
             renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
         }
 
-        binding.btnCheckUpdate.setOnClickListener {
-            if (updateCheckRunning) return@setOnClickListener
-            lifecycleScope.launch {
-                updateCheckRunning = true
-                binding.btnCheckUpdate.isEnabled = false
-                binding.btnCheckUpdate.text = "Checking..."
-                try {
-                    when (val res = GitHubReleaseUpdater.checkLatestRelease(this@MainActivity, playbackManager.httpClient)) {
-                        is UpdateCheckResult.UpToDate -> {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Already up to date (${res.currentVersion})",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                        is UpdateCheckResult.Error -> {
-                            Toast.makeText(
-                                this@MainActivity,
-                                "Update check failed: ${res.message}",
-                                Toast.LENGTH_LONG
-                            ).show()
-                        }
-                        is UpdateCheckResult.UpdateAvailable -> {
-                            if (!packageManager.canRequestPackageInstalls()) {
-                                OtaUpdater.openUnknownAppSourcesSettings(this@MainActivity)
-                                Toast.makeText(
-                                    this@MainActivity,
-                                    "Update ${res.latestTag} found — enable Install Unknown Apps then tap Check Update again",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            } else {
-                                binding.btnCheckUpdate.text = "Downloading..."
-                                val dl = GitHubReleaseUpdater.downloadAndVerifyUpdate(
-                                    this@MainActivity,
-                                    playbackManager.httpClient,
-                                    res
-                                )
-                                if (dl.success && dl.file != null) {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        "Installing ${res.latestTag}...",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                    OtaUpdater.triggerInstall(this@MainActivity, dl.file)
-                                } else {
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        "Update failed: ${dl.error ?: "Unknown error"}",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                            }
-                        }
-                    }
-                } finally {
-                    updateCheckRunning = false
-                    binding.btnCheckUpdate.isEnabled = true
-                    binding.btnCheckUpdate.text = "Check Update"
-                }
-            }
-        }
+        binding.btnCheckUpdate.setOnClickListener { triggerUpdateCheck() }
+        binding.btnOnboardingCheckUpdate.setOnClickListener { triggerUpdateCheck() }
 
         binding.btnDevOptions.setOnClickListener {
             launchSettingsIntent(
@@ -169,18 +131,31 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        binding.btnRefresh.setOnClickListener {
+        val refreshClickListener = View.OnClickListener {
             renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
         }
+        binding.btnRefresh.setOnClickListener(refreshClickListener)
+        binding.btnOnboardingRefresh.setOnClickListener(refreshClickListener)
+
+        val focusQrClickListener = View.OnClickListener { openQrFocus() }
+        binding.btnFocusQr.setOnClickListener(focusQrClickListener)
+        binding.btnOnboardingFocusQr.setOnClickListener(focusQrClickListener)
+        binding.ivQrCode.setOnClickListener(focusQrClickListener)
+        binding.ivOnboardingQr.setOnClickListener(focusQrClickListener)
+        binding.btnCloseFocusQr.setOnClickListener { closeQrFocus() }
+        binding.layoutQrFocusOverlay.setOnClickListener { closeQrFocus() }
 
         binding.btnResetPairing.setOnClickListener {
             runtime.resetPairing()
             lastQrUrl = null
+            lastOnboardingQrPayload = null
+            lastFocusQrPayload = null
+            closeQrFocus()
             renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
             Toast.makeText(this, "Pairing token & Cast identity reset", Toast.LENGTH_LONG).show()
         }
 
-        binding.btnRefresh.requestFocus()
+        updateStandbyMode(prefs.pairedClientCount.value > 0)
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -221,6 +196,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
+                    prefs.pairedClientCount.collect { count ->
+                        updateStandbyMode(count > 0)
+                        diagRefreshSignal.tryEmit(Unit)
+                    }
+                }
+                launch {
                     playbackManager.state.collect { state ->
                         renderPlaybackState(state)
                     }
@@ -245,6 +226,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val status = playbackManager.state.value.status
+        if (status == PlaybackState.STATUS_IDLE && isQrFocusOpen && keyCode == KeyEvent.KEYCODE_BACK) {
+            closeQrFocus()
+            return true
+        }
         if (status != PlaybackState.STATUS_IDLE) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER,
@@ -291,9 +276,17 @@ class MainActivity : AppCompatActivity() {
             lastRenderedStatus = state.status
             osdHideJob?.cancel()
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            binding.btnRefresh.requestFocus()
+            if (!isQrFocusOpen) {
+                if (prefs.pairedClientCount.value > 0) {
+                    binding.btnRefresh.requestFocus()
+                } else {
+                    binding.btnOnboardingFocusQr.requestFocus()
+                }
+            }
             return
         }
+
+        closeQrFocus()
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         binding.tvOsdTitle.text = state.title.ifBlank { "ProjCast" }
@@ -333,7 +326,106 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateDialButton() {
-        binding.btnDialToggle.text = if (prefs.dialEnabled) "DIAL: ON" else "DIAL: OFF"
+        val label = if (prefs.dialEnabled) "DIAL: ON" else "DIAL: OFF"
+        binding.btnDialToggle.text = label
+        binding.btnOnboardingDialToggle.text = label
+    }
+
+    private fun updateStandbyMode(isPaired: Boolean) {
+        if (lastPairedState == isPaired) return
+        lastPairedState = isPaired
+        binding.layoutOnboarding.visibility = if (isPaired) View.GONE else View.VISIBLE
+        binding.layoutPairedStatus.visibility = if (isPaired) View.VISIBLE else View.GONE
+        if (isPaired) {
+            closeQrFocus()
+            binding.btnRefresh.requestFocus()
+        } else if (!isQrFocusOpen) {
+            binding.btnOnboardingFocusQr.requestFocus()
+        }
+    }
+
+    private fun openQrFocus() {
+        isQrFocusOpen = true
+        binding.layoutQrFocusOverlay.visibility = View.VISIBLE
+        binding.btnCloseFocusQr.requestFocus()
+    }
+
+    private fun closeQrFocus() {
+        if (!isQrFocusOpen) return
+        isQrFocusOpen = false
+        binding.layoutQrFocusOverlay.visibility = View.GONE
+        if (prefs.pairedClientCount.value > 0) {
+            binding.btnFocusQr.requestFocus()
+        } else {
+            binding.btnOnboardingFocusQr.requestFocus()
+        }
+    }
+
+    private fun setCheckUpdateButtonsState(enabled: Boolean, label: String) {
+        binding.btnCheckUpdate.isEnabled = enabled
+        binding.btnCheckUpdate.text = label
+        binding.btnOnboardingCheckUpdate.isEnabled = enabled
+        binding.btnOnboardingCheckUpdate.text = label
+    }
+
+    private fun triggerUpdateCheck() {
+        if (updateCheckRunning) return
+        lifecycleScope.launch {
+            updateCheckRunning = true
+            setCheckUpdateButtonsState(false, "Checking...")
+            try {
+                when (val res = GitHubReleaseUpdater.checkLatestRelease(this@MainActivity, playbackManager.httpClient)) {
+                    is UpdateCheckResult.UpToDate -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Already up to date (${res.currentVersion})",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    is UpdateCheckResult.Error -> {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Update check failed: ${res.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        if (!packageManager.canRequestPackageInstalls()) {
+                            OtaUpdater.openUnknownAppSourcesSettings(this@MainActivity)
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Update ${res.latestTag} found — enable Install Unknown Apps then tap Check Update again",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            setCheckUpdateButtonsState(false, "Downloading...")
+                            val dl = GitHubReleaseUpdater.downloadAndVerifyUpdate(
+                                this@MainActivity,
+                                playbackManager.httpClient,
+                                res
+                            )
+                            if (dl.success && dl.file != null) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Installing ${res.latestTag}...",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                                OtaUpdater.triggerInstall(this@MainActivity, dl.file)
+                            } else {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "Update failed: ${dl.error ?: "Unknown error"}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                }
+            } finally {
+                updateCheckRunning = false
+                setCheckUpdateButtonsState(true, "Check Update")
+            }
+        }
     }
 
     private fun renderDiagnostics(ssdpStats: SsdpStats, loungeStatus: LoungeStatus) {
@@ -346,16 +438,49 @@ class MainActivity : AppCompatActivity() {
         val baseUrl = "https://$ip:8443"
         val pin = runtime.diagServer.currentPairingPin()
         val tls = runtime.diagServer.currentTlsBundle()
-        val qrUrl = "$baseUrl/#code=$pin&fp=${tls.spkiSha256Hex}"
-        binding.tvEndpointUrl.text = "Open $baseUrl  |  Code: $pin  |  SPKI: ${tls.shortFingerprint}"
+        val qrPayload = "projcast://pair?ip=$ip&port=8443&code=$pin&fp=${tls.spkiSha256Hex}"
+        val (appVer, appCode) = getAppVersionPair()
 
-        if (ip != "<no-lan-ip>" && lastQrUrl != qrUrl) {
-            lastQrUrl = qrUrl
-            binding.ivQrCode.setImageBitmap(QrCodeGenerator.generate(qrUrl, 260))
+        // Onboarding views
+        binding.tvOnboardingCode.text = pin
+        val ytSummary = when {
+            !prefs.dialEnabled -> "DIAL Disabled"
+            loungeStatus.connected && !loungeStatus.pairingCode.isNullOrBlank() ->
+                "Ready (TV Code: ${loungeStatus.pairingCode})"
+            loungeStatus.connected -> "Ready"
+            else -> "Connecting..."
         }
+        binding.tvOnboardingDetails.text = buildString {
+            appendLine("IPv4    : $ip")
+            appendLine("SPKI    : ${tls.shortFingerprint}")
+            appendLine("YouTube : $ytSummary")
+            append("Version : v$appVer (code $appCode)")
+        }
+        binding.tvOnboardingVersionLabel.text = "v$appVer ($appCode)"
 
+        // Paired status views
+        binding.tvEndpointUrl.text = "Open $baseUrl  |  Code: $pin  |  SPKI: ${tls.shortFingerprint}"
         binding.tvSystemSummary.text = formatSystemSummary(diag, loungeStatus)
         binding.tvCodecSummary.text = formatCodecSummary(diag)
+
+        // QR Focus overlay views
+        binding.tvFocusCode.text = pin
+        binding.tvFocusMeta.text = "IPv4 : $ip\nSPKI : ${tls.shortFingerprint}"
+
+        if (ip != "<no-lan-ip>") {
+            if (lastQrUrl != qrPayload) {
+                lastQrUrl = qrPayload
+                binding.ivQrCode.setImageBitmap(QrCodeGenerator.generate(qrPayload, 260))
+            }
+            if (lastOnboardingQrPayload != qrPayload) {
+                lastOnboardingQrPayload = qrPayload
+                binding.ivOnboardingQr.setImageBitmap(QrCodeGenerator.generate(qrPayload, 480))
+            }
+            if (lastFocusQrPayload != qrPayload) {
+                lastFocusQrPayload = qrPayload
+                binding.ivFocusQr.setImageBitmap(QrCodeGenerator.generate(qrPayload, 640))
+            }
+        }
     }
 
     private fun formatSystemSummary(diag: DeviceDiagnostics, lounge: LoungeStatus): String {
@@ -384,6 +509,7 @@ class MainActivity : AppCompatActivity() {
                     "(lowMem=${diag.memory.isLowMemory})"
             )
             appendLine("TLS    : ${tls.shortFingerprint}")
+            appendLine("Paired : ${prefs.pairedClientCount.value} device(s)")
             appendLine("OTA OK : ${diag.canInstallUpdates} (armed=${if (otaRemaining > 0) "${otaRemaining}s" else "no"})")
             if (otaRemaining > 0 && otaCode != null) {
                 appendLine("OTA Code: $otaCode")

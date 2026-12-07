@@ -2,6 +2,9 @@ package com.projcast.tv.media
 
 import android.content.Context
 import com.projcast.tv.diag.ServerSecurity
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -23,12 +26,15 @@ class AppPrefs(context: Context) {
 
     private val json = Json { ignoreUnknownKeys = true }
     private var cachedSessions: MutableList<SessionRecord>? = null
+    private val _pairedClientCount = MutableStateFlow(0)
+    val pairedClientCount: StateFlow<Int> = _pairedClientCount.asStateFlow()
 
     init {
         // Remove any legacy single static plaintext auth token
         if (prefs.contains(KEY_LEGACY_AUTH_TOKEN)) {
             prefs.edit().remove(KEY_LEGACY_AUTH_TOKEN).apply()
         }
+        _pairedClientCount.value = loadSessions(System.currentTimeMillis()).size
     }
 
     val deviceUuid: String
@@ -70,6 +76,7 @@ class AppPrefs(context: Context) {
             current.removeAt(0)
         }
         cachedSessions = current
+        _pairedClientCount.value = current.size
         SecretStore.putSecret(prefs, KEY_SESSION_TOKENS, json.encodeToString(current))
     }
 
@@ -97,6 +104,7 @@ class AppPrefs(context: Context) {
     @Synchronized
     fun clearSessionTokens() {
         cachedSessions = mutableListOf()
+        _pairedClientCount.value = 0
         SecretStore.putSecret(prefs, KEY_SESSION_TOKENS, null)
     }
 
@@ -107,11 +115,13 @@ class AppPrefs(context: Context) {
             if (removed) {
                 SecretStore.putSecret(prefs, KEY_SESSION_TOKENS, json.encodeToString(existing))
             }
+            _pairedClientCount.value = existing.size
             return existing
         }
 
         val raw = SecretStore.getSecret(prefs, KEY_SESSION_TOKENS)
         if (raw.isNullOrBlank()) {
+            _pairedClientCount.value = 0
             return mutableListOf<SessionRecord>().also { cachedSessions = it }
         }
 
@@ -134,6 +144,7 @@ class AppPrefs(context: Context) {
             SecretStore.putSecret(prefs, KEY_SESSION_TOKENS, json.encodeToString(records))
         }
         cachedSessions = records
+        _pairedClientCount.value = records.size
         return records
     }
 

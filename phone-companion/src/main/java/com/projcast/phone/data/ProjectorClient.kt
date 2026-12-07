@@ -67,6 +67,9 @@ class ProjectorClient(context: Context) {
     private val _pendingCertFingerprint = MutableStateFlow(prefs.certFingerprint)
     val pendingCertFingerprint: StateFlow<String?> = _pendingCertFingerprint.asStateFlow()
 
+    private val _isPairing = MutableStateFlow(false)
+    val isPairing: StateFlow<Boolean> = _isPairing.asStateFlow()
+
     private val _pendingShareTarget = MutableStateFlow<String?>(null)
     val pendingShareTarget: StateFlow<String?> = _pendingShareTarget.asStateFlow()
 
@@ -236,89 +239,133 @@ class ProjectorClient(context: Context) {
     }
 
     fun pairWithPin(pin: String) {
-        val ip = _projectorIp.value
+        pairInternal(ipOverride = null, pin = pin, expectedCertFingerprint = null)
+    }
+
+    fun pairWithIpAndPin(ip: String, pin: String) {
+        val cleanIp = ip.trim()
+        if (!ProjectorDiscovery.isValidLanIpv4(cleanIp)) {
+            _snackbarMessage.tryEmit("Enter a valid LAN IPv4 address")
+            return
+        }
+        pairInternal(ipOverride = cleanIp, pin = pin, expectedCertFingerprint = null)
+    }
+
+    fun pairWithQr(payload: PairingQrPayload) {
+        if (!ProjectorDiscovery.isValidLanIpv4(payload.ip) || payload.port != HTTPS_PORT) {
+            _snackbarMessage.tryEmit("Invalid projector QR code")
+            return
+        }
+        pairInternal(
+            ipOverride = payload.ip,
+            pin = payload.code,
+            expectedCertFingerprint = payload.certFingerprint
+        )
+    }
+
+    private fun pairInternal(
+        ipOverride: String?,
+        pin: String,
+        expectedCertFingerprint: String?
+    ) {
+        if (_isPairing.value) return
+        val ip = ipOverride?.trim()?.takeIf { it.isNotEmpty() } ?: _projectorIp.value
         val cleanCode = pin.filter { it.isLetterOrDigit() }.uppercase()
-        if (ip.isNullOrBlank() || cleanCode.length != 8) {
+        if (ip.isNullOrBlank() || !ProjectorDiscovery.isValidLanIpv4(ip)) {
+            _snackbarMessage.tryEmit("Enter or discover a valid projector IP address")
+            return
+        }
+        if (cleanCode.length != 8) {
             _snackbarMessage.tryEmit("Enter the 8-character pairing code from the projector")
             return
         }
+        if (ipOverride != null) {
+            prefs.projectorIp = ip
+            _projectorIp.value = ip
+        }
         val challengeUrl = buildApiUrl(ip, "api", "pair", "challenge") ?: return
         val pairUrl = buildApiUrl(ip, "api", "pair") ?: return
+        _isPairing.value = true
         scope.launch {
-            val pendingFp = _pendingCertFingerprint.value
-                ?: ProjectorDiscovery.probeCandidate(ip, httpClient)?.certFingerprint
-            if (pendingFp.isNullOrBlank()) {
-                _snackbarMessage.tryEmit("Could not verify projector TLS certificate")
-                return@launch
-            }
-            _pendingCertFingerprint.value = pendingFp
-
-            val pinned = ProjectorTls.createPinnedClient(httpClient, pendingFp)
-            runCatching {
-                val challengeReq = Request.Builder().url(challengeUrl).get().build()
-                val challenge = pinned.newCall(challengeReq).execute().use { chResp ->
-                    when {
-                        chResp.isSuccessful -> json.decodeFromString<PairChallengeResponse>(chResp.body?.string().orEmpty())
-                        chResp.code == 403 -> {
-                            _snackbarMessage.tryEmit("Open the ProjCast standby screen on the projector to pair")
-                            return@launch
-                        }
-                        chResp.code == 429 -> {
-                            _snackbarMessage.tryEmit("Too many pairing attempts. Wait 60s.")
-                            return@launch
-                        }
-                        else -> {
-                            _snackbarMessage.tryEmit("Pairing challenge failed (HTTP ${chResp.code})")
-                            return@launch
-                        }
-                    }
-                }
-                if (challenge.certFingerprint.isNotBlank() &&
-                    !ProjectorTls.constantTimeEquals(challenge.certFingerprint, pendingFp)
-                ) {
-                    _snackbarMessage.tryEmit("Certificate fingerprint mismatch")
+            try {
+                val pendingFp = expectedCertFingerprint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    ?: _pendingCertFingerprint.value
+                    ?: ProjectorDiscovery.probeCandidate(ip, httpClient)?.certFingerprint
+                if (pendingFp.isNullOrBlank()) {
+                    _snackbarMessage.tryEmit("Could not verify projector TLS certificate")
                     return@launch
                 }
+                _pendingCertFingerprint.value = pendingFp
 
-                val clientNonce = ProjectorTls.generateClientNonce()
-                val proof = ProjectorTls.computePairingProof(
-                    code = cleanCode,
-                    spkiSha256Hex = pendingFp,
-                    serverNonce = challenge.nonce,
-                    clientNonce = clientNonce
-                )
-                val body = json.encodeToString(
-                    PairRequest(
-                        nonce = challenge.nonce,
-                        clientNonce = clientNonce,
-                        proof = proof
-                    )
-                ).toRequestBody(jsonMediaType)
-                val req = Request.Builder().url(pairUrl).post(body).build()
-                pinned.newCall(req).execute().use { resp ->
-                    when {
-                        resp.isSuccessful -> {
-                            val pair = json.decodeFromString<PairResponse>(resp.body?.string().orEmpty())
-                            if (pair.certFingerprint.isNotBlank() &&
-                                !ProjectorTls.constantTimeEquals(pair.certFingerprint, pendingFp)
-                            ) {
-                                _snackbarMessage.tryEmit("Certificate fingerprint mismatch")
-                                return@use
+                val pinned = ProjectorTls.createPinnedClient(httpClient, pendingFp)
+                runCatching {
+                    val challengeReq = Request.Builder().url(challengeUrl).get().build()
+                    val challenge = pinned.newCall(challengeReq).execute().use { chResp ->
+                        when {
+                            chResp.isSuccessful -> json.decodeFromString<PairChallengeResponse>(chResp.body?.string().orEmpty())
+                            chResp.code == 403 -> {
+                                _snackbarMessage.tryEmit("Open the ProjCast standby screen on the projector to pair")
+                                return@launch
                             }
-                            prefs.certFingerprint = pendingFp
-                            prefs.authToken = pair.token
-                            prefs.projectorUuid = pair.deviceUuid
-                            _pairingRequired.value = false
-                            _snackbarMessage.tryEmit("Paired with projector")
-                            connectToIp(ip)
+                            chResp.code == 429 -> {
+                                _snackbarMessage.tryEmit("Too many pairing attempts. Wait 60s.")
+                                return@launch
+                            }
+                            else -> {
+                                _snackbarMessage.tryEmit("Pairing challenge failed (HTTP ${chResp.code})")
+                                return@launch
+                            }
                         }
-                        resp.code == 403 -> _snackbarMessage.tryEmit("Open the ProjCast standby screen on the projector to pair")
-                        resp.code == 429 -> _snackbarMessage.tryEmit("Too many pairing attempts. Wait 60s.")
-                        else -> _snackbarMessage.tryEmit("Invalid pairing code")
                     }
+                    if (challenge.certFingerprint.isNotBlank() &&
+                        !ProjectorTls.constantTimeEquals(challenge.certFingerprint, pendingFp)
+                    ) {
+                        _snackbarMessage.tryEmit("Certificate fingerprint mismatch")
+                        return@launch
+                    }
+
+                    val clientNonce = ProjectorTls.generateClientNonce()
+                    val proof = ProjectorTls.computePairingProof(
+                        code = cleanCode,
+                        spkiSha256Hex = pendingFp,
+                        serverNonce = challenge.nonce,
+                        clientNonce = clientNonce
+                    )
+                    val body = json.encodeToString(
+                        PairRequest(
+                            nonce = challenge.nonce,
+                            clientNonce = clientNonce,
+                            proof = proof
+                        )
+                    ).toRequestBody(jsonMediaType)
+                    val req = Request.Builder().url(pairUrl).post(body).build()
+                    pinned.newCall(req).execute().use { resp ->
+                        when {
+                            resp.isSuccessful -> {
+                                val pair = json.decodeFromString<PairResponse>(resp.body?.string().orEmpty())
+                                if (pair.certFingerprint.isNotBlank() &&
+                                    !ProjectorTls.constantTimeEquals(pair.certFingerprint, pendingFp)
+                                ) {
+                                    _snackbarMessage.tryEmit("Certificate fingerprint mismatch")
+                                    return@use
+                                }
+                                prefs.certFingerprint = pendingFp
+                                prefs.authToken = pair.token
+                                prefs.projectorUuid = pair.deviceUuid
+                                _pairingRequired.value = false
+                                _snackbarMessage.tryEmit("Paired with projector")
+                                connectToIp(ip)
+                            }
+                            resp.code == 403 -> _snackbarMessage.tryEmit("Open the ProjCast standby screen on the projector to pair")
+                            resp.code == 429 -> _snackbarMessage.tryEmit("Too many pairing attempts. Wait 60s.")
+                            else -> _snackbarMessage.tryEmit("Invalid pairing code")
+                        }
+                    }
+                }.onFailure {
+                    _snackbarMessage.tryEmit("Pairing error: ${it.message}")
                 }
-            }.onFailure {
-                _snackbarMessage.tryEmit("Pairing error: ${it.message}")
+            } finally {
+                _isPairing.value = false
             }
         }
     }
