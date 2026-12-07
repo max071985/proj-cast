@@ -23,6 +23,11 @@ object QrFrameDecoder {
         rowStride: Int,
         pixelStride: Int
     ): ByteArray {
+        if (width <= 0 || height <= 0 || rowStride < width || pixelStride <= 0 ||
+            width.toLong() * height.toLong() > 16_000_000L
+        ) {
+            return ByteArray(0)
+        }
         val dup = planeBuffer.duplicate()
         dup.rewind()
         val out = ByteArray(width * height)

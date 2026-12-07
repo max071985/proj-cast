@@ -1,9 +1,13 @@
 package com.projcast.phone.data
 
 import kotlinx.serialization.json.Json
+import okhttp3.ConnectionSpec
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
@@ -20,6 +24,24 @@ import javax.net.ssl.X509TrustManager
 object ProjectorTls {
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val sha256HexRegex = Regex("^[0-9a-f]{64}$")
+
+    fun readBoundedUtf8(resp: Response, maxBytes: Int = 64 * 1024): String {
+        val src = resp.body?.source() ?: return ""
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(4096)
+        var total = 0
+        while (true) {
+            val read = src.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw IOException("Response exceeded $maxBytes byte limit")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
 
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -40,6 +62,7 @@ object ProjectorTls {
 
     fun createPinnedClient(baseClient: OkHttpClient, expectedCertSha256Hex: String): OkHttpClient {
         val expected = expectedCertSha256Hex.trim().lowercase()
+        require(sha256HexRegex.matches(expected)) { "Invalid SHA-256 SPKI pin" }
         val trustManager = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 throw CertificateException("Client certificates not supported")
@@ -63,6 +86,7 @@ object ProjectorTls {
         }
 
         return baseClient.newBuilder()
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier(HostnameVerifier { hostname, _ ->
                 ProjectorDiscovery.isValidLanIpv4(hostname)
@@ -102,16 +126,18 @@ object ProjectorTls {
             init(null, arrayOf<TrustManager>(captureTrustManager), SecureRandom())
         }
 
+        val targetIp = ip.trim()
         val probeClient = baseClient.newBuilder()
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .sslSocketFactory(sslContext.socketFactory, captureTrustManager)
             .hostnameVerifier(HostnameVerifier { hostname, _ ->
-                ProjectorDiscovery.isValidLanIpv4(hostname)
+                hostname == targetIp
             })
             .build()
 
         val url = HttpUrl.Builder()
             .scheme("https")
-            .host(ip.trim())
+            .host(targetIp)
             .port(httpsPort)
             .addPathSegments("api/health")
             .build()
@@ -120,7 +146,7 @@ object ProjectorTls {
         return runCatching {
             probeClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
-                val body = resp.body?.string().orEmpty()
+                val body = readBoundedUtf8(resp)
                 val health = json.decodeFromString<HealthResponse>(body)
                 val fp = capturedFingerprint ?: return@use null
                 if (health.service != "projcast") return@use null

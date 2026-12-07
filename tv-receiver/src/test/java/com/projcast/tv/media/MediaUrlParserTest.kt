@@ -60,6 +60,9 @@ class MediaUrlParserTest {
         )
         assertNull(MediaUrlParser.parse("http://10.0.0.5/video.mp4"))
         assertNull(MediaUrlParser.parse("https://youtube.com@evil.example/video.mp4"))
+        assertNull(MediaUrlParser.parse("ftp://youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertNull(MediaUrlParser.parse("file:///etc/passwd"))
+        assertNull(MediaUrlParser.parse("https://www.twitch.tv/videos/" + "1".repeat(21)))
         assertNull(MediaUrlParser.parse("   "))
     }
 

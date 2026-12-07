@@ -51,5 +51,9 @@ class QrFrameDecoderTest {
         )
         val decodedFromStrided = QrFrameDecoder.decodeLuminance(extracted, width, height)
         assertEquals(payloadText, decodedFromStrided)
+
+        assertEquals(0, QrFrameDecoder.extractTightYPlane(ByteBuffer.wrap(padded), 0, 10, 10, 1).size)
+        assertEquals(0, QrFrameDecoder.extractTightYPlane(ByteBuffer.wrap(padded), 10, 10, 5, 1).size)
+        assertEquals(0, QrFrameDecoder.extractTightYPlane(ByteBuffer.wrap(padded), 10, 10, 10, 0).size)
     }
 }

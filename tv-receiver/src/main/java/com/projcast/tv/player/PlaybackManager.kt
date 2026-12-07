@@ -27,6 +27,7 @@ import com.projcast.tv.media.PlaybackSource
 import com.projcast.tv.media.ResolvedMedia
 import com.projcast.tv.media.TwitchStreamResolver
 import com.projcast.tv.media.YouTubeStreamResolver
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,6 +42,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -79,6 +81,7 @@ class PlaybackManager(
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
+        .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
         .followRedirects(true)
         .followSslRedirects(false)
         .dns(MediaNetworkGuard.safeDns)
@@ -115,14 +118,15 @@ class PlaybackManager(
     }
 
     fun playUrl(rawInput: String, startPositionMs: Long = 0L) {
+        val safeLabel = sanitizeDisplayInput(rawInput)
         val parsed = MediaUrlParser.parse(rawInput)
         if (parsed == null) {
             _state.update {
                 it.copy(
                     status = PlaybackState.STATUS_ERROR,
-                    title = rawInput,
+                    title = safeLabel,
                     currentVideoId = null,
-                    error = "Unsupported URL or channel: $rawInput"
+                    error = "Unsupported URL or channel: $safeLabel"
                 )
             }
             return
@@ -130,7 +134,20 @@ class PlaybackManager(
 
         lastRawInput = rawInput
         retryCount = 0
-        loadTarget(parsed, rawInput, resumePositionMs = startPositionMs.coerceAtLeast(0L))
+        loadTarget(parsed, safeLabel, resumePositionMs = startPositionMs.coerceAtLeast(0L))
+    }
+
+    private fun sanitizeDisplayInput(raw: String): String {
+        return raw.replace(Regex("[\\r\\n\\t]+"), " ").trim().take(120)
+    }
+
+    private fun canonicalSourceType(target: ParsedMediaTarget): String {
+        return when (target) {
+            is ParsedMediaTarget.YouTubeVideo -> "YOUTUBE"
+            is ParsedMediaTarget.TwitchLive -> "TWITCH"
+            is ParsedMediaTarget.TwitchVod -> "TWITCH_VOD"
+            is ParsedMediaTarget.DirectUrl -> "DIRECT"
+        }
     }
 
     private fun loadTarget(parsed: ParsedMediaTarget, rawLabel: String, resumePositionMs: Long) {
@@ -142,7 +159,7 @@ class PlaybackManager(
                     status = PlaybackState.STATUS_LOADING,
                     title = rawLabel,
                     subtitle = "Resolving stream...",
-                    sourceType = parsed.javaClass.simpleName.uppercase(),
+                    sourceType = canonicalSourceType(parsed),
                     currentVideoId = videoId,
                     error = null
                 )
@@ -151,6 +168,8 @@ class PlaybackManager(
             try {
                 val resolved = resolveTarget(parsed)
                 startExoPlayer(resolved, resumePositionMs)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 _state.update {
                     it.copy(

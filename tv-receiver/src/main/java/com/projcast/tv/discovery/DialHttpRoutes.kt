@@ -2,6 +2,7 @@ package com.projcast.tv.discovery
 
 import com.projcast.tv.diag.HardwareProbe
 import com.projcast.tv.diag.PairRateLimiter
+import com.projcast.tv.diag.ServerSecurity
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
@@ -32,16 +33,23 @@ fun Route.registerDialRoutes(
     playbackManager: PlaybackManager,
     loungeClient: LoungeSessionClient,
     onWakePlayerUi: () -> Unit,
-    httpPort: Int = 8080
+    httpPort: Int = 8080,
+    activeLanIpProvider: () -> String? = { HardwareProbe.collectNetwork().ipv4Address }
 ) {
     val dialMutationLimiter = PairRateLimiter(maxAttempts = 6, windowMs = 60_000L)
+    val dialReadLimiter = PairRateLimiter(maxAttempts = 120, windowMs = 60_000L)
 
     get("/dial/device-desc.xml") {
         if (!prefs.dialEnabled) {
             call.respond(HttpStatusCode.NotFound, "DIAL disabled")
             return@get
         }
-        val hostIp = resolveHostIp(call)
+        val remoteIp = call.request.local.remoteAddress
+        if (!dialReadLimiter.tryConsume(remoteIp)) {
+            call.respond(HttpStatusCode.TooManyRequests, "Too many DIAL requests")
+            return@get
+        }
+        val hostIp = resolveHostIp(call, activeLanIpProvider)
         call.response.header("Application-URL", "http://$hostIp:$httpPort/dial/apps/")
         val xml = DialXmlBuilder.buildDeviceDescription(prefs.deviceName, prefs.deviceUuid)
         call.respondText(xml, ContentType.Application.Xml, HttpStatusCode.OK)
@@ -50,6 +58,11 @@ fun Route.registerDialRoutes(
     suspend fun handleYouTubeStatus(call: ApplicationCall) {
         if (!prefs.dialEnabled) {
             call.respond(HttpStatusCode.NotFound, "DIAL disabled")
+            return
+        }
+        val remoteIp = call.request.local.remoteAddress
+        if (!dialReadLimiter.tryConsume(remoteIp)) {
+            call.respond(HttpStatusCode.TooManyRequests, "Too many DIAL requests")
             return
         }
         val status = loungeClient.status.value
@@ -90,12 +103,19 @@ fun Route.registerDialRoutes(
             call.respond(HttpStatusCode.Conflict, "Another stream is currently playing")
             return
         }
-        val body = withTimeoutOrNull(10_000L) {
+        val bodyResult = withTimeoutOrNull(10_000L) {
             readBoundedBody(call, maxBytes = 8192)
         }
-        if (body == null) {
+        if (bodyResult == null) {
             call.respond(HttpStatusCode.RequestTimeout, "DIAL request body timed out")
             return
+        }
+        val body = when (bodyResult) {
+            is BoundedBodyResult.TooLarge -> {
+                call.respond(HttpStatusCode.PayloadTooLarge, "DIAL request body too large")
+                return
+            }
+            is BoundedBodyResult.Ok -> bodyResult.text
         }
         val params = DialXmlBuilder.parseFormBody(body)
         loungeClient.recordDialPost(body)
@@ -119,7 +139,7 @@ fun Route.registerDialRoutes(
             }
         }
 
-        val hostIp = resolveHostIp(call)
+        val hostIp = resolveHostIp(call, activeLanIpProvider)
         call.response.header(HttpHeaders.Location, "http://$hostIp:$httpPort/dial/apps/YouTube/run")
         call.respond(HttpStatusCode.Created, "")
     }
@@ -143,7 +163,7 @@ fun Route.registerDialRoutes(
             return@delete
         }
         withContext(Dispatchers.Main) {
-            if (playbackManager.state.value.sourceType == "YOUTUBE") {
+            if (playbackManager.state.value.sourceType.startsWith("YOUTUBE", ignoreCase = true)) {
                 playbackManager.stop()
             }
         }
@@ -151,28 +171,37 @@ fun Route.registerDialRoutes(
     }
 }
 
-private suspend fun readBoundedBody(call: ApplicationCall, maxBytes: Int): String {
-    return runCatching {
-        val channel = call.receiveChannel()
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(1024)
-        var total = 0
-        while (total < maxBytes) {
-            val toRead = minOf(buf.size, maxBytes - total)
-            val read = channel.readAvailable(buf, 0, toRead)
-            if (read == -1) break
-            if (read > 0) {
-                out.write(buf, 0, read)
-                total += read
-            }
-        }
-        out.toString(Charsets.UTF_8.name())
-    }.getOrDefault("")
+private sealed class BoundedBodyResult {
+    data class Ok(val text: String) : BoundedBodyResult()
+    data object TooLarge : BoundedBodyResult()
 }
 
-private fun resolveHostIp(call: ApplicationCall): String {
-    val lanIp = HardwareProbe.collectNetwork().ipv4Address
+private suspend fun readBoundedBody(call: ApplicationCall, maxBytes: Int): BoundedBodyResult {
+    val channel = call.receiveChannel()
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(1024)
+    var total = 0
+    while (true) {
+        val toRead = minOf(buf.size, maxBytes - total + 1)
+        val read = channel.readAvailable(buf, 0, toRead)
+        if (read == -1) break
+        if (read > 0) {
+            total += read
+            if (total > maxBytes) {
+                return BoundedBodyResult.TooLarge
+            }
+            out.write(buf, 0, read)
+        }
+    }
+    return BoundedBodyResult.Ok(out.toString(Charsets.UTF_8.name()))
+}
+
+private fun resolveHostIp(call: ApplicationCall, activeLanIpProvider: () -> String?): String {
+    val lanIp = activeLanIpProvider()
     if (!lanIp.isNullOrBlank()) return lanIp
-    val local = call.request.local.localHost
-    return if (local == "0.0.0.0" || local.isBlank()) "127.0.0.1" else local
+    val localAddr = call.request.local.localAddress.trim()
+    if (localAddr != "0.0.0.0" && ServerSecurity.isPrivateOrLoopbackIp(localAddr)) {
+        return localAddr
+    }
+    return "127.0.0.1"
 }

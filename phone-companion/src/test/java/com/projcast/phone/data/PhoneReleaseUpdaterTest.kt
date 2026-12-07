@@ -58,7 +58,19 @@ class PhoneReleaseUpdaterTest {
         assertTrue(PhoneReleaseUpdater.isAllowedGitHubHost("api.github.com"))
         assertTrue(PhoneReleaseUpdater.isAllowedGitHubHost("github.com"))
         assertTrue(PhoneReleaseUpdater.isAllowedGitHubHost("objects.githubusercontent.com"))
+        assertFalse(PhoneReleaseUpdater.isAllowedGitHubHost("raw.githubusercontent.com"))
         assertFalse(PhoneReleaseUpdater.isAllowedGitHubHost("evil.com"))
+
+        assertTrue(
+            PhoneReleaseUpdater.isAllowedReleaseAssetUrl(
+                "https://github.com/max071985/proj-cast/releases/download/v0.5.6/phone-companion-release.apk"
+            )
+        )
+        assertFalse(
+            PhoneReleaseUpdater.isAllowedReleaseAssetUrl(
+                "https://github.com/evil/proj-cast/releases/download/v0.5.6/phone-companion-release.apk"
+            )
+        )
     }
 
     @Test

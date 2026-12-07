@@ -148,6 +148,12 @@ object ServerSecurity {
         return normalized in ALLOWED_DIAL_ORIGINS
     }
 
+    fun isAllowedSecFetchSite(secFetchSite: String?): Boolean {
+        val normalized = secFetchSite?.trim()?.lowercase()
+        if (normalized.isNullOrEmpty()) return true
+        return normalized == "same-origin" || normalized == "none"
+    }
+
     fun isPrivateOrLoopbackIp(rawIp: String?): Boolean {
         var clean = rawIp?.trim()?.lowercase() ?: return false
         if (clean.isEmpty()) return false

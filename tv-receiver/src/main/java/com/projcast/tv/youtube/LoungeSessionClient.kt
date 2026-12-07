@@ -4,10 +4,12 @@ import com.projcast.tv.discovery.DialXmlBuilder
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,6 +33,9 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -68,9 +73,16 @@ class LoungeSessionClient(
         }
     }
 
-    private val client: OkHttpClient = playbackManager.httpClient.newBuilder()
+    private val controlClient: OkHttpClient = playbackManager.httpClient.newBuilder()
         .cookieJar(loungeCookieJar)
-        .readTimeout(0, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    private val longPollClient: OkHttpClient = playbackManager.httpClient.newBuilder()
+        .cookieJar(loungeCookieJar)
+        .readTimeout(75, TimeUnit.SECONDS)
         .pingInterval(30, TimeUnit.SECONDS)
         .build()
 
@@ -79,55 +91,76 @@ class LoungeSessionClient(
     )
     val status: StateFlow<LoungeStatus> = _status.asStateFlow()
 
+    private val lifecycleLock = Any()
     private var sessionJob: Job? = null
     private var stateSyncJob: Job? = null
+
+    @Volatile
     private var activeSid: String? = null
+
+    @Volatile
     private var activeGsessionId: String? = null
+
+    @Volatile
     private var activeToken: String? = null
+
+    @Volatile
     private var lastAid: Long = 0L
     private val ofsCounter = AtomicInteger(0)
     private val ridCounter = AtomicInteger(2)
     private val commandMutex = Mutex()
 
     private var queueVideoIds: MutableList<String> = mutableListOf()
+
+    @Volatile
     private var queueIndex: Int = 0
+
+    @Volatile
     private var activeListId: String? = null
 
     fun start() {
-        if (sessionJob?.isActive == true) return
-        sessionJob = scope.launch {
-            runConnectionLoop()
+        synchronized(lifecycleLock) {
+            if (sessionJob?.isActive == true) return
+            sessionJob = scope.launch {
+                runConnectionLoop()
+            }
+            startStateSyncLoop()
         }
-        startStateSyncLoop()
     }
 
     fun reconnectNow() {
-        sessionJob?.cancel()
-        sessionJob = scope.launch {
-            runConnectionLoop()
+        synchronized(lifecycleLock) {
+            sessionJob?.cancel()
+            sessionJob = scope.launch {
+                runConnectionLoop()
+            }
+            startStateSyncLoop()
         }
-        startStateSyncLoop()
     }
 
     fun stop() {
-        sessionJob?.cancel()
-        sessionJob = null
-        stateSyncJob?.cancel()
-        stateSyncJob = null
-        activeSid = null
-        activeGsessionId = null
-        _status.update { it.copy(connected = false) }
+        synchronized(lifecycleLock) {
+            sessionJob?.cancel()
+            sessionJob = null
+            stateSyncJob?.cancel()
+            stateSyncJob = null
+            activeSid = null
+            activeGsessionId = null
+            _status.update { it.copy(connected = false) }
+        }
     }
 
     fun resetAndReconnect() {
-        stop()
-        activeToken = null
-        cookieStore.clear()
-        queueVideoIds.clear()
-        queueIndex = 0
-        activeListId = null
-        _status.value = LoungeStatus(screenId = prefs.loungeScreenId)
-        start()
+        synchronized(lifecycleLock) {
+            stop()
+            activeToken = null
+            cookieStore.clear()
+            queueVideoIds.clear()
+            queueIndex = 0
+            activeListId = null
+            _status.value = LoungeStatus(screenId = prefs.loungeScreenId)
+            start()
+        }
     }
 
     fun recordDialPost(rawBody: String) {
@@ -155,8 +188,8 @@ class LoungeSessionClient(
                 .url("https://www.youtube.com/api/lounge/pairing/register_pairing_code")
                 .post(body)
                 .build()
-            client.newCall(req).execute().use { resp ->
-                val respBody = resp.body?.string().orEmpty()
+            controlClient.newCall(req).execute().use { resp ->
+                val respBody = runCatching { readBoundedBody(resp) }.getOrDefault("")
                 if (!resp.isSuccessful) {
                     _status.update {
                         it.copy(lastError = "register_pairing_code HTTP ${resp.code}: ${respBody.take(120)}")
@@ -168,6 +201,7 @@ class LoungeSessionClient(
                 }
             }
         }.getOrElse { t ->
+            if (t is CancellationException) throw t
             _status.update {
                 it.copy(lastError = "register_pairing_code ${t.javaClass.simpleName}: ${t.message}")
             }
@@ -180,7 +214,7 @@ class LoungeSessionClient(
         var attempt = 0
         var tokenFetchedAtMs = 0L
 
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             try {
                 val screenId = ensureScreenId()
                 val now = System.currentTimeMillis()
@@ -217,8 +251,10 @@ class LoungeSessionClient(
                 pushNowPlayingAndState(playbackManager.state.value)
 
                 runLongPoll(sid, gsessionId, token)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
-                if (!scope.isActive) break
+                if (!currentCoroutineContext().isActive) break
                 activeSid = null
                 activeGsessionId = null
                 val msg = "${t.javaClass.simpleName}: ${t.message}"
@@ -244,11 +280,11 @@ class LoungeSessionClient(
             .url("https://www.youtube.com/api/lounge/pairing/generate_screen_id")
             .get()
             .build()
-        val id = client.newCall(req).execute().use { resp ->
+        val id = controlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("generate_screen_id HTTP ${resp.code}")
             }
-            resp.body?.string()?.trim().orEmpty()
+            readBoundedBody(resp, 4096).trim()
         }
         if (id.isBlank()) throw IllegalStateException("Empty screenId from YouTube")
         prefs.loungeScreenId = id
@@ -263,11 +299,11 @@ class LoungeSessionClient(
             .url("https://www.youtube.com/api/lounge/pairing/get_lounge_token_batch")
             .post(body)
             .build()
-        val raw = client.newCall(req).execute().use { resp ->
+        val raw = controlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("get_lounge_token_batch HTTP ${resp.code}")
             }
-            resp.body?.string().orEmpty()
+            readBoundedBody(resp, 64 * 1024)
         }
         val obj = json.parseToJsonElement(raw) as? JsonObject
             ?: throw IllegalStateException("Invalid token JSON")
@@ -292,11 +328,11 @@ class LoungeSessionClient(
             .url("https://www.youtube.com/api/lounge/pairing/get_pairing_code?ctx=pair")
             .post(body)
             .build()
-        val raw = client.newCall(req).execute().use { resp ->
+        val raw = controlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("get_pairing_code HTTP ${resp.code}")
             }
-            resp.body?.string()?.trim().orEmpty()
+            readBoundedBody(resp, 4096).trim()
         }
         return LoungeProtocolParser.formatPairingCode(raw)
     }
@@ -326,8 +362,8 @@ class LoungeSessionClient(
             .header("X-YouTube-LoungeId-Token", token)
             .post(body)
             .build()
-        val raw = client.newCall(req).execute().use { resp ->
-            val respBody = resp.body?.string().orEmpty()
+        val raw = controlClient.newCall(req).execute().use { resp ->
+            val respBody = readBoundedBody(resp)
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Initial bind HTTP ${resp.code}: ${respBody.take(120)}")
             }
@@ -346,7 +382,7 @@ class LoungeSessionClient(
     }
 
     private suspend fun runLongPoll(sid: String, gsessionId: String, token: String) {
-        while (scope.isActive) {
+        while (currentCoroutineContext().isActive) {
             val url = "https://www.youtube.com/api/lounge/bc/bind".toHttpUrl().newBuilder()
                 .addQueryParameter("RID", "rpc")
                 .addQueryParameter("SID", sid)
@@ -368,15 +404,15 @@ class LoungeSessionClient(
                 .header("X-YouTube-LoungeId-Token", token)
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
+            longPollClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                    val errBody = runCatching { readBoundedBody(resp, 1024) }.getOrDefault("")
                     throw IllegalStateException("Long-poll HTTP ${resp.code}: ${errBody.take(120)}")
                 }
                 val source = resp.body?.source() ?: return@use
                 val buffer = StringBuilder()
 
-                while (scope.isActive) {
+                while (currentCoroutineContext().isActive) {
                     val line = source.readUtf8Line() ?: break
                     val trimmed = line.trim()
                     if (buffer.isEmpty() && (trimmed.isEmpty() || trimmed.all { it.isDigit() })) {
@@ -513,7 +549,7 @@ class LoungeSessionClient(
         queueIndex = 0
         activeListId = null
         val cur = playbackManager.state.value
-        if (cur.sourceType == "YOUTUBE" && cur.status != PlaybackState.STATUS_IDLE) {
+        if (cur.sourceType.startsWith("YOUTUBE", ignoreCase = true) && cur.status != PlaybackState.STATUS_IDLE) {
             withContext(Dispatchers.Main) {
                 playbackManager.stop()
             }
@@ -649,9 +685,9 @@ class LoungeSessionClient(
                         .header("X-YouTube-LoungeId-Token", token)
                         .post(form.build())
                         .build()
-                    client.newCall(req).execute().use { resp ->
+                    controlClient.newCall(req).execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            val errBody = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                            val errBody = runCatching { readBoundedBody(resp, 1024) }.getOrDefault("")
                             _status.update {
                                 it.copy(lastError = "sendCommand($eventName) HTTP ${resp.code}: ${errBody.take(100)}")
                             }
@@ -660,6 +696,23 @@ class LoungeSessionClient(
                 }
             }
         }
+    }
+
+    private fun readBoundedBody(resp: Response, maxBytes: Int = 256 * 1024): String {
+        val src = resp.body?.source() ?: return ""
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = src.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw IOException("Lounge response exceeded $maxBytes byte limit")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     private fun str(obj: JsonObject, key: String): String? {

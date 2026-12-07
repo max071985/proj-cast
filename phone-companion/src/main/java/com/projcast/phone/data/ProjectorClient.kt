@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.ConnectionSpec
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -40,6 +41,7 @@ class ProjectorClient(context: Context) {
 
     private val httpClient = OkHttpClient.Builder()
         .protocols(listOf(Protocol.HTTP_1_1))
+        .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
@@ -66,6 +68,14 @@ class ProjectorClient(context: Context) {
 
     private val _pendingCertFingerprint = MutableStateFlow(prefs.certFingerprint)
     val pendingCertFingerprint: StateFlow<String?> = _pendingCertFingerprint.asStateFlow()
+
+    private val _pendingCertIp = MutableStateFlow(
+        prefs.projectorIp.takeIf { !prefs.certFingerprint.isNullOrBlank() }
+    )
+    val pendingCertIp: StateFlow<String?> = _pendingCertIp.asStateFlow()
+
+    private val _pendingPairPayload = MutableStateFlow<PairingQrPayload?>(null)
+    val pendingPairPayload: StateFlow<PairingQrPayload?> = _pendingPairPayload.asStateFlow()
 
     private val _isPairing = MutableStateFlow(false)
     val isPairing: StateFlow<Boolean> = _isPairing.asStateFlow()
@@ -161,6 +171,38 @@ class ProjectorClient(context: Context) {
         _pendingShareTarget.value = null
     }
 
+    fun stageExternalPairPayload(payload: PairingQrPayload) {
+        if (!ProjectorDiscovery.isValidLanIpv4(payload.ip) || payload.port != HTTPS_PORT) {
+            _snackbarMessage.tryEmit("Invalid projector pairing link")
+            return
+        }
+        _pendingPairPayload.value = payload
+    }
+
+    fun confirmExternalPairPayload() {
+        val payload = _pendingPairPayload.value ?: return
+        _pendingPairPayload.value = null
+        if (!_pairingRequired.value) {
+            clearPairingCredentials()
+        }
+        pairWithQr(payload)
+    }
+
+    fun dismissExternalPairPayload() {
+        _pendingPairPayload.value = null
+    }
+
+    private fun clearPairingCredentials() {
+        prefs.authToken = null
+        prefs.projectorUuid = null
+        prefs.certFingerprint = null
+        cachedPinnedClient = null
+        cachedPinnedFingerprint = null
+        _pendingCertFingerprint.value = null
+        _pendingCertIp.value = null
+        handleUnauthorized()
+    }
+
     fun discoverAndConnect() {
         discoveryJob?.cancel()
         discoveryJob = scope.launch {
@@ -177,6 +219,7 @@ class ProjectorClient(context: Context) {
                 if (pinnedFp.isNullOrBlank() || prefs.authToken.isNullOrBlank()) {
                     prefs.projectorIp = discovered.ip
                     _projectorIp.value = discovered.ip
+                    _pendingCertIp.value = discovered.ip
                     _pendingCertFingerprint.value = discovered.certFingerprint
                     _pairingRequired.value = true
                     _connectionStatus.value = ConnectionStatus.OFFLINE
@@ -227,6 +270,7 @@ class ProjectorClient(context: Context) {
             if (unpaired != null) {
                 prefs.projectorIp = clean
                 _projectorIp.value = clean
+                _pendingCertIp.value = clean
                 _pendingCertFingerprint.value = unpaired.certFingerprint
                 _pairingRequired.value = true
                 _connectionStatus.value = ConnectionStatus.OFFLINE
@@ -288,13 +332,16 @@ class ProjectorClient(context: Context) {
         _isPairing.value = true
         scope.launch {
             try {
-                val pendingFp = expectedCertFingerprint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-                    ?: _pendingCertFingerprint.value
+                val explicitFp = expectedCertFingerprint?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                val cachedFpForIp = _pendingCertFingerprint.value?.takeIf { _pendingCertIp.value == ip }
+                val pendingFp = explicitFp
+                    ?: cachedFpForIp
                     ?: ProjectorDiscovery.probeCandidate(ip, httpClient)?.certFingerprint
                 if (pendingFp.isNullOrBlank()) {
                     _snackbarMessage.tryEmit("Could not verify projector TLS certificate")
                     return@launch
                 }
+                _pendingCertIp.value = ip
                 _pendingCertFingerprint.value = pendingFp
 
                 val pinned = ProjectorTls.createPinnedClient(httpClient, pendingFp)
@@ -302,7 +349,9 @@ class ProjectorClient(context: Context) {
                     val challengeReq = Request.Builder().url(challengeUrl).get().build()
                     val challenge = pinned.newCall(challengeReq).execute().use { chResp ->
                         when {
-                            chResp.isSuccessful -> json.decodeFromString<PairChallengeResponse>(chResp.body?.string().orEmpty())
+                            chResp.isSuccessful -> json.decodeFromString<PairChallengeResponse>(
+                                ProjectorTls.readBoundedUtf8(chResp)
+                            )
                             chResp.code == 403 -> {
                                 _snackbarMessage.tryEmit("Open the ProjCast standby screen on the projector to pair")
                                 return@launch
@@ -342,7 +391,7 @@ class ProjectorClient(context: Context) {
                     pinned.newCall(req).execute().use { resp ->
                         when {
                             resp.isSuccessful -> {
-                                val pair = json.decodeFromString<PairResponse>(resp.body?.string().orEmpty())
+                                val pair = json.decodeFromString<PairResponse>(ProjectorTls.readBoundedUtf8(resp))
                                 if (pair.certFingerprint.isNotBlank() &&
                                     !ProjectorTls.constantTimeEquals(pair.certFingerprint, pendingFp)
                                 ) {
@@ -362,6 +411,7 @@ class ProjectorClient(context: Context) {
                         }
                     }
                 }.onFailure {
+                    if (it is CancellationException) throw it
                     _snackbarMessage.tryEmit("Pairing error: ${it.message}")
                 }
             } finally {
@@ -371,13 +421,7 @@ class ProjectorClient(context: Context) {
     }
 
     fun unpair() {
-        prefs.authToken = null
-        prefs.projectorUuid = null
-        prefs.certFingerprint = null
-        cachedPinnedClient = null
-        cachedPinnedFingerprint = null
-        _pendingCertFingerprint.value = null
-        handleUnauthorized()
+        clearPairingCredentials()
         _snackbarMessage.tryEmit("Unpaired from projector")
     }
 
@@ -426,7 +470,7 @@ class ProjectorClient(context: Context) {
                     } else if (!resp.isSuccessful) {
                         _snackbarMessage.tryEmit("Cast failed (HTTP ${resp.code})")
                     } else {
-                        val body = resp.body?.string().orEmpty()
+                        val body = ProjectorTls.readBoundedUtf8(resp)
                         runCatching { json.decodeFromString<PlaybackState>(body) }
                             .onSuccess {
                                 _playbackState.value = it
@@ -435,6 +479,7 @@ class ProjectorClient(context: Context) {
                     }
                 }
             }.onFailure {
+                if (it is CancellationException) throw it
                 _snackbarMessage.tryEmit("Cast error: ${it.message}")
             }
         }
@@ -541,7 +586,7 @@ class ProjectorClient(context: Context) {
                             handleVolumeCommitFailure(commitRev, "Volume update failed (HTTP ${resp.code})")
                         }
                         else -> {
-                            val body = resp.body?.string().orEmpty()
+                            val body = ProjectorTls.readBoundedUtf8(resp)
                             val serverState = runCatching {
                                 json.decodeFromString<PlaybackState>(body)
                             }.getOrNull()
@@ -605,7 +650,7 @@ class ProjectorClient(context: Context) {
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
-                        val remote = json.decodeFromString<List<String>>(resp.body?.string().orEmpty())
+                        val remote = json.decodeFromString<List<String>>(ProjectorTls.readBoundedUtf8(resp))
                         val local = prefs.favoriteChannels
                         val localOnly = local.filterNot { it in remote }
                         val merged = (remote + localOnly).distinct().take(CompanionPrefs.MAX_FAVORITES)
@@ -653,7 +698,7 @@ class ProjectorClient(context: Context) {
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
-                        val remote = json.decodeFromString<List<String>>(resp.body?.string().orEmpty())
+                        val remote = json.decodeFromString<List<String>>(ProjectorTls.readBoundedUtf8(resp))
                         val merged = (remote + _favorites.value).distinct().take(CompanionPrefs.MAX_FAVORITES)
                         prefs.favoriteChannels = merged
                         _favorites.value = merged
@@ -680,7 +725,7 @@ class ProjectorClient(context: Context) {
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
-                        val remote = json.decodeFromString<List<String>>(resp.body?.string().orEmpty())
+                        val remote = json.decodeFromString<List<String>>(ProjectorTls.readBoundedUtf8(resp))
                         val merged = remote.filterNot { it == clean }
                         prefs.favoriteChannels = merged
                         _favorites.value = merged
@@ -702,7 +747,7 @@ class ProjectorClient(context: Context) {
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
-                        _config.value = json.decodeFromString(resp.body?.string().orEmpty())
+                        _config.value = json.decodeFromString(ProjectorTls.readBoundedUtf8(resp))
                     }
                 }
             }
@@ -723,7 +768,7 @@ class ProjectorClient(context: Context) {
                     if (resp.code == 401) {
                         handleUnauthorized()
                     } else if (resp.isSuccessful) {
-                        _config.value = json.decodeFromString(resp.body?.string().orEmpty())
+                        _config.value = json.decodeFromString(ProjectorTls.readBoundedUtf8(resp))
                         _snackbarMessage.tryEmit("Settings saved")
                     }
                 }
@@ -767,6 +812,7 @@ class ProjectorClient(context: Context) {
             .build()
         webSocket = pinned.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (this@ProjectorClient.webSocket !== webSocket) return
                 _connectionStatus.value = ConnectionStatus.CONNECTED
                 _pairingRequired.value = false
                 volumeSync.onReconnected()
@@ -777,6 +823,7 @@ class ProjectorClient(context: Context) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (this@ProjectorClient.webSocket !== webSocket) return
                 runCatching { json.decodeFromString<PlaybackState>(text) }
                     .onSuccess {
                         _playbackState.value = it
@@ -785,6 +832,7 @@ class ProjectorClient(context: Context) {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (this@ProjectorClient.webSocket !== webSocket) return
                 if (response?.code == 401 || response?.code == 403) {
                     handleUnauthorized()
                 } else {
@@ -794,6 +842,7 @@ class ProjectorClient(context: Context) {
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (this@ProjectorClient.webSocket !== webSocket) return
                 if (code == 1008) {
                     handleUnauthorized()
                 } else if (code != 1000) {
@@ -808,10 +857,15 @@ class ProjectorClient(context: Context) {
         if (_pairingRequired.value) return
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            delay(2500L)
-            if (isActive && _projectorIp.value == ip && !_pairingRequired.value) {
+            val delays = longArrayOf(2500L, 5000L, 10_000L, 15_000L)
+            var attempt = 0
+            while (isActive && _projectorIp.value == ip && !_pairingRequired.value) {
+                delay(delays[attempt.coerceAtMost(delays.lastIndex)])
+                attempt++
+                if (!isActive || _projectorIp.value != ip || _pairingRequired.value) break
                 if (ProjectorDiscovery.isProjCastAlive(ip, httpClient, prefs.projectorUuid, prefs.certFingerprint)) {
                     openWebSocket(ip)
+                    break
                 }
             }
         }

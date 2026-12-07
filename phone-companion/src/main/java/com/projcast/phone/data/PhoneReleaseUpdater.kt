@@ -11,11 +11,13 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
@@ -51,7 +53,7 @@ sealed class PhoneUpdateCheckResult {
         val latestTag: String,
         val assetName: String,
         val downloadUrl: String,
-        val expectedSha256Hex: String?,
+        val expectedSha256Hex: String,
         val sizeBytes: Long
     ) : PhoneUpdateCheckResult()
 
@@ -69,6 +71,7 @@ object PhoneReleaseUpdater {
     const val GITHUB_OWNER = "max071985"
     const val GITHUB_REPO = "proj-cast"
     const val LATEST_RELEASE_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+    const val EXPECTED_DOWNLOAD_PREFIX = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/download/"
     const val MIN_APK_BYTES = 100_000L
     const val MAX_APK_BYTES = 50L * 1024L * 1024L
     private const val MAX_METADATA_BYTES = 256L * 1024L
@@ -76,11 +79,11 @@ object PhoneReleaseUpdater {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val sha256HexRegex = Regex("^[0-9a-f]{64}$")
-    private val githubUserContentRegex = Regex("^[a-z0-9-]+\\.githubusercontent\\.com$")
     private val allowedExactHosts = setOf(
         "api.github.com",
         "github.com",
         "objects.githubusercontent.com",
+        "objects-origin.githubusercontent.com",
         "release-assets.githubusercontent.com",
         "github-releases.githubusercontent.com"
     )
@@ -89,8 +92,9 @@ object PhoneReleaseUpdater {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
+            .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
             .followRedirects(true)
-            .followSslRedirects(true)
+            .followSslRedirects(false)
             .addNetworkInterceptor { chain ->
                 val url = chain.request().url
                 if (!url.isHttps || !isAllowedGitHubHost(url.host)) {
@@ -104,7 +108,11 @@ object PhoneReleaseUpdater {
     internal fun isAllowedGitHubHost(host: String): Boolean {
         val clean = host.trim().lowercase()
         if (clean.isEmpty()) return false
-        return clean in allowedExactHosts || githubUserContentRegex.matches(clean)
+        return clean in allowedExactHosts
+    }
+
+    internal fun isAllowedReleaseAssetUrl(url: String): Boolean {
+        return url.trim().startsWith(EXPECTED_DOWNLOAD_PREFIX, ignoreCase = true)
     }
 
     internal fun isValidSha256Hex(value: String?): Boolean {
@@ -147,7 +155,7 @@ object PhoneReleaseUpdater {
         val candidates = assets.filter { asset ->
             asset.name.endsWith(".apk", ignoreCase = true) &&
                 (asset.size == 0L || asset.size in MIN_APK_BYTES..MAX_APK_BYTES) &&
-                asset.browserDownloadUrl.startsWith("https://", ignoreCase = true) &&
+                isAllowedReleaseAssetUrl(asset.browserDownloadUrl) &&
                 asset.name.contains("phone", ignoreCase = true)
         }
         return candidates.firstOrNull { it.name.equals("phone-companion-release.apk", ignoreCase = true) }
@@ -210,7 +218,15 @@ object PhoneReleaseUpdater {
     }
 
     private fun extractCertDigests(info: PackageInfo): Set<String> {
-        val signatures: Array<Signature>? = info.signingInfo?.apkContentsSigners
+        val signingInfo = info.signingInfo
+        val modernSigners: Array<Signature>? = when {
+            signingInfo == null -> null
+            signingInfo.hasMultipleSigners() -> signingInfo.apkContentsSigners
+            else -> signingInfo.apkContentsSigners?.takeIf { it.isNotEmpty() }
+                ?: signingInfo.signingCertificateHistory?.takeLast(1)?.toTypedArray()
+        }
+        @Suppress("DEPRECATION")
+        val signatures: Array<Signature>? = modernSigners?.takeIf { it.isNotEmpty() } ?: info.signatures
         if (signatures.isNullOrEmpty()) return emptySet()
         val md = MessageDigest.getInstance("SHA-256")
         return signatures.map { sig ->
@@ -230,9 +246,17 @@ object PhoneReleaseUpdater {
         }
 
         val pm = context.packageManager
-        val sigFlag = PackageManager.GET_SIGNING_CERTIFICATES
-        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, sigFlag)
-            ?: return "Unreadable APK archive."
+        @Suppress("DEPRECATION")
+        val legacyCombinedFlag = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+        val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageArchiveInfo(apkFile.absolutePath, legacyCombinedFlag)
+        } ?: return "Unreadable APK archive."
 
         if (archiveInfo.packageName != context.packageName) {
             return "Package name mismatch (${archiveInfo.packageName})."
@@ -242,11 +266,11 @@ object PhoneReleaseUpdater {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageInfo(
                     context.packageName,
-                    PackageManager.PackageInfoFlags.of(sigFlag.toLong())
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
                 )
             } else {
                 @Suppress("DEPRECATION")
-                pm.getPackageInfo(context.packageName, sigFlag)
+                pm.getPackageInfo(context.packageName, legacyCombinedFlag)
             }
         }.getOrNull() ?: return "Cannot inspect installed package."
 
@@ -329,7 +353,7 @@ object PhoneReleaseUpdater {
             if (expectedSha == null) {
                 val sumsAsset = release.assets.firstOrNull {
                     it.name.equals("SHA256SUMS.txt", ignoreCase = true) &&
-                        it.browserDownloadUrl.startsWith("https://", ignoreCase = true) &&
+                        isAllowedReleaseAssetUrl(it.browserDownloadUrl) &&
                         it.size <= MAX_SHA256SUMS_BYTES
                 }
                 if (sumsAsset != null) {
@@ -346,6 +370,12 @@ object PhoneReleaseUpdater {
                 }
             }
 
+            if (expectedSha == null) {
+                return@runCatching PhoneUpdateCheckResult.Error(
+                    "Release ${release.tagName} is missing SHA-256 verification digest"
+                )
+            }
+
             PhoneUpdateCheckResult.UpdateAvailable(
                 currentVersion = currentVersionName,
                 latestTag = release.tagName,
@@ -355,6 +385,7 @@ object PhoneReleaseUpdater {
                 sizeBytes = apkAsset.size
             )
         }.getOrElse { t ->
+            if (t is CancellationException) throw t
             PhoneUpdateCheckResult.Error("${t.javaClass.simpleName}: ${t.message}")
         }
     }
@@ -367,6 +398,12 @@ object PhoneReleaseUpdater {
         if (tempFile.exists()) tempFile.delete()
 
         runCatching {
+            if (!isAllowedReleaseAssetUrl(update.downloadUrl)) {
+                return@runCatching PhoneUpdateDownloadResult(false, error = "Blocked non-release download URL")
+            }
+            if (!isValidSha256Hex(update.expectedSha256Hex)) {
+                return@runCatching PhoneUpdateDownloadResult(false, error = "Missing or invalid expected SHA-256 digest")
+            }
             val req = Request.Builder()
                 .url(update.downloadUrl)
                 .header("User-Agent", "ProjCastPhone/${update.currentVersion}")
@@ -401,9 +438,7 @@ object PhoneReleaseUpdater {
             }
 
             val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-            if (update.expectedSha256Hex != null &&
-                !constantTimeEquals(actualSha256, update.expectedSha256Hex)
-            ) {
+            if (!constantTimeEquals(actualSha256, update.expectedSha256Hex)) {
                 tempFile.delete()
                 return@runCatching PhoneUpdateDownloadResult(false, error = "APK SHA-256 checksum mismatch")
             }
@@ -423,6 +458,7 @@ object PhoneReleaseUpdater {
             PhoneUpdateDownloadResult(true, file = targetFile)
         }.getOrElse { t ->
             if (tempFile.exists()) tempFile.delete()
+            if (t is CancellationException) throw t
             PhoneUpdateDownloadResult(false, error = "${t.javaClass.simpleName}: ${t.message}")
         }
     }

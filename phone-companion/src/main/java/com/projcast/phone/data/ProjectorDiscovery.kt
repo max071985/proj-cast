@@ -2,6 +2,7 @@ package com.projcast.phone.data
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -137,6 +138,8 @@ object ProjectorDiscovery {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             // Fall through to null
         } finally {
@@ -168,7 +171,7 @@ object ProjectorDiscovery {
             return runCatching {
                 pinnedClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
-                    val body = resp.body?.string().orEmpty()
+                    val body = ProjectorTls.readBoundedUtf8(resp)
                     val health = json.decodeFromString<HealthResponse>(body)
                     if (health.service == "projcast" &&
                         (expectedUuid.isNullOrBlank() || health.deviceUuid == expectedUuid)

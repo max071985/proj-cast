@@ -1,6 +1,10 @@
 (() => {
   const TOKEN_KEY = 'projcast_token';
   let ws = null;
+  let reconnectTimer = null;
+  let wsAuthed = false;
+  let isDraggingSeek = false;
+  let isDraggingVol = false;
   let lastState = {};
   let authToken = localStorage.getItem(TOKEN_KEY) || '';
 
@@ -93,24 +97,47 @@
   }
 
   function connectWs() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.close();
+      ws = null;
+    }
+    wsAuthed = false;
     if (!authToken) {
       document.getElementById('wsBadge').textContent = 'Pairing needed';
       showPairCard(true);
       return;
     }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(proto + '//' + location.host + '/ws/control');
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ action: 'auth', token: authToken }));
-      document.getElementById('wsBadge').textContent = 'Connected';
-      showPairCard(false);
+    const socket = new WebSocket(proto + '//' + location.host + '/ws/control');
+    ws = socket;
+    socket.onopen = () => {
+      if (ws !== socket) return;
+      document.getElementById('wsBadge').textContent = 'Authenticating...';
+      socket.send(JSON.stringify({ action: 'auth', token: authToken }));
     };
-    ws.onmessage = (ev) => {
+    socket.onmessage = (ev) => {
+      if (ws !== socket) return;
       try {
-        renderState(JSON.parse(ev.data));
+        const state = JSON.parse(ev.data);
+        if (!wsAuthed) {
+          wsAuthed = true;
+          document.getElementById('wsBadge').textContent = 'Connected';
+          showPairCard(false);
+          loadFavs();
+        }
+        renderState(state);
       } catch (_) {}
     };
-    ws.onclose = (ev) => {
+    socket.onclose = (ev) => {
+      if (ws !== socket) return;
+      wsAuthed = false;
       if (ev.code === 1008) {
         document.getElementById('wsBadge').textContent = 'Unauthorized';
         authToken = '';
@@ -119,7 +146,7 @@
         return;
       }
       document.getElementById('wsBadge').textContent = 'Reconnecting...';
-      setTimeout(connectWs, 2000);
+      reconnectTimer = setTimeout(connectWs, 2000);
     };
   }
 
@@ -200,12 +227,16 @@
     const seek = document.getElementById('seekBar');
     seek.disabled = !!s.isLive || !s.durationMs;
     seek.max = s.durationMs || 100;
-    seek.value = s.isLive ? 100 : (s.positionMs || 0);
+    if (!isDraggingSeek) {
+      seek.value = s.isLive ? 100 : (s.positionMs || 0);
+    }
     document.getElementById('timePos').textContent = fmtTime(s.positionMs);
     document.getElementById('timeDur').textContent = s.isLive ? 'LIVE' : fmtTime(s.durationMs);
 
-    document.getElementById('volBar').value = s.volumePercent ?? 100;
-    document.getElementById('volVal').textContent = s.volumePercent ?? 100;
+    if (!isDraggingVol) {
+      document.getElementById('volBar').value = s.volumePercent ?? 100;
+      document.getElementById('volVal').textContent = s.volumePercent ?? 100;
+    }
 
     document.getElementById('btnQ1080').className = s.maxHeight === 1080 ? '' : 'ghost';
     document.getElementById('btnQ720').className = s.maxHeight === 720 ? '' : 'ghost';
@@ -235,7 +266,7 @@
 
   function sendCtrl(action, value = null) {
     const payload = JSON.stringify({ action, value });
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (ws && wsAuthed && ws.readyState === WebSocket.OPEN) {
       ws.send(payload);
     } else {
       apiFetch('/api/control', {
@@ -356,10 +387,16 @@
       return;
     }
     const file = input.files[0];
-    status.textContent = 'Uploading ' + file.name + '...';
+    status.textContent = 'Hashing & uploading ' + file.name + '...';
+    const buf = await file.arrayBuffer();
+    const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+    const sha256Hex = bytesToHex(hashBuf);
     const r = await fetch('/update', {
       method: 'POST',
-      headers: { 'X-ProjCast-OTA-Token': otaCode },
+      headers: {
+        'X-ProjCast-OTA-Token': otaCode,
+        'X-ProjCast-OTA-SHA256': sha256Hex
+      },
       body: file
     });
     const d = await r.json().catch(() => ({}));
@@ -388,7 +425,10 @@
       if (e.key === 'Enter') addFav();
     });
 
-    document.getElementById('seekBar').addEventListener('change', (e) => {
+    const seekEl = document.getElementById('seekBar');
+    seekEl.addEventListener('pointerdown', () => { isDraggingSeek = true; });
+    seekEl.addEventListener('change', (e) => {
+      isDraggingSeek = false;
       sendCtrl('seek', parseInt(e.target.value, 10));
     });
     document.getElementById('btnSeekBack').addEventListener('click', () => sendCtrl('seek_by', -10000));
@@ -398,10 +438,14 @@
     document.getElementById('btnRefreshStream').addEventListener('click', () => sendCtrl('refresh'));
     document.getElementById('btnStop').addEventListener('click', () => sendCtrl('stop'));
 
-    document.getElementById('volBar').addEventListener('input', (e) => {
+    const volEl = document.getElementById('volBar');
+    volEl.addEventListener('pointerdown', () => { isDraggingVol = true; });
+    volEl.addEventListener('input', (e) => {
+      isDraggingVol = true;
       document.getElementById('volVal').textContent = e.target.value;
     });
-    document.getElementById('volBar').addEventListener('change', (e) => {
+    volEl.addEventListener('change', (e) => {
+      isDraggingVol = false;
       sendCtrl('volume', parseInt(e.target.value, 10));
     });
     document.getElementById('btnQ1080').addEventListener('click', () => sendCtrl('quality', 1080));

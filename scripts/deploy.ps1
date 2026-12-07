@@ -153,7 +153,7 @@ function Resolve-ProjectorIpBySsdp {
                     if (($server -like "*ProjCast*") -or ($port -eq 8080)) {
                         if ($seenIps.Add($ip)) {
                             try {
-                                $curlArgs = @("-sS", "--max-time", "2", "-k")
+                                $curlArgs = @("-sS", "--proto", "=https", "--max-time", "2", "-k")
                                 if ($SpkiPin) {
                                     $curlArgs += @("--pinnedpubkey", $SpkiPin)
                                 }
@@ -212,6 +212,18 @@ if ($DebugBuild) {
     Write-Warning "Building DEBUG APK (android:debuggable=true). Use release builds for production deployment."
 }
 
+if ($AutoOta -or $OtaIp) {
+    if (-not $OtaToken) {
+        throw "One-time OTA code is required. Press 'Allow Updates' on the projector remote and pass -OtaToken <code-from-screen> or set `$env:PROJCAST_OTA_TOKEN."
+    }
+    if ($OtaToken -notmatch '^[A-Za-z0-9-]{8,64}$') {
+        throw "Invalid -OtaToken format."
+    }
+    if (-not $CertPin -and -not $AllowUnpinnedOta) {
+        throw "TLS SPKI pin (-CertPin 'sha256//...') is required for OTA upload. Read 'SPKI Pin' on the projector's armed OTA screen, or pass -AllowUnpinnedOta explicitly."
+    }
+}
+
 if ($AutoAdb -and -not $AdbIp) {
     if (-not $CertPin -and -not $AllowUnpinnedAdb) {
         throw "TLS SPKI pin (-CertPin 'sha256//...') is required for -AutoAdb discovery. Pass -CertPin, -AdbIp <ip>, or -AllowUnpinnedAdb explicitly."
@@ -227,6 +239,9 @@ if ($AutoAdb -and -not $AdbIp) {
 }
 
 if ($AutoOta -and -not $OtaIp) {
+    if (-not $CertPin) {
+        Write-Warning "Discovering OTA target via SSDP without TLS certificate pinning (-AllowUnpinnedOta)."
+    }
     $OtaIp = Resolve-ProjectorIpBySsdp -ExpectedUuid $ProjectorUuid -SpkiPin $CertPin
     if (-not $OtaIp) {
         throw "Could not discover ProjCast projector via SSDP on the local network."
@@ -256,26 +271,18 @@ if (-not (Test-Path $apkPath)) {
 }
 
 if ($OtaIp) {
-    if (-not $OtaToken) {
-        throw "One-time OTA code is required. Press 'Allow Updates' on the projector remote and pass -OtaToken <code-from-screen> or set `$env:PROJCAST_OTA_TOKEN."
-    }
-    if ($OtaToken -notmatch '^[A-Za-z0-9-]{8,64}$') {
-        throw "Invalid -OtaToken format."
-    }
-    if (-not $CertPin -and -not $AllowUnpinnedOta) {
-        throw "TLS SPKI pin (-CertPin 'sha256//...') is required for OTA upload. Read 'SPKI Pin' on the projector's armed OTA screen, or pass -AllowUnpinnedOta explicitly."
-    }
-
     $otaUrl = "https://${OtaIp}:8443/update"
-    Write-Host "Pushing APK over pinned HTTPS OTA to $otaUrl..." -ForegroundColor Cyan
+    $apkSha256 = (Get-FileHash -Algorithm SHA256 -Path $apkPath).Hash.ToLowerInvariant()
+    Write-Host "Pushing APK (sha256=$apkSha256) over pinned HTTPS OTA to $otaUrl..." -ForegroundColor Cyan
 
     $curlConfig = @(
         "header = `"X-ProjCast-OTA-Token: $OtaToken`"",
+        "header = `"X-ProjCast-OTA-SHA256: $apkSha256`"",
         "header = `"Expect:`"",
         "header = `"Content-Type: application/vnd.android.package-archive`""
     ) -join "`n"
 
-    $curlArgs = @("--fail-with-body", "-sS", "--max-time", "30", "-k")
+    $curlArgs = @("--fail-with-body", "-sS", "--proto", "=https", "--max-time", "30", "-k")
     if ($CertPin) {
         $curlArgs += @("--pinnedpubkey", $CertPin)
     } else {

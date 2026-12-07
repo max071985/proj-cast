@@ -87,9 +87,7 @@ class LocalTlsKeyStore(
             setKeyEntry(KEY_ALIAS, privateKey, current.password, arrayOf(newCert))
         }
         keystoreFile.parentFile?.mkdirs()
-        FileOutputStream(keystoreFile).use { fos ->
-            updatedKs.store(fos, current.password)
-        }
+        writeKeyStoreAtomically(keystoreFile, updatedKs, current.password)
         cachedBundle = toBundle(updatedKs, current.password, newCert)
         return true
     }
@@ -151,10 +149,37 @@ class LocalTlsKeyStore(
                 load(null, password)
                 setKeyEntry(KEY_ALIAS, keyPair.private, password, arrayOf(cert))
             }
-            FileOutputStream(file).use { fos ->
-                keyStore.store(fos, password)
-            }
+            writeKeyStoreAtomically(file, keyStore, password)
             return toBundle(keyStore, password, cert)
+        }
+
+        private fun writeKeyStoreAtomically(file: File, keyStore: KeyStore, password: CharArray) {
+            val parent = file.parentFile
+            parent?.mkdirs()
+            val tmpFile = File(parent, "${file.name}.tmp")
+            if (tmpFile.exists()) {
+                tmpFile.delete()
+            }
+            FileOutputStream(tmpFile).use { fos ->
+                keyStore.store(fos, password)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            applyOwnerOnlyPermissions(tmpFile)
+            if (!tmpFile.renameTo(file)) {
+                tmpFile.copyTo(file, overwrite = true)
+                tmpFile.delete()
+            }
+            applyOwnerOnlyPermissions(file)
+        }
+
+        private fun applyOwnerOnlyPermissions(file: File) {
+            runCatching {
+                file.setReadable(false, false)
+                file.setReadable(true, true)
+                file.setWritable(false, false)
+                file.setWritable(true, true)
+            }
         }
 
         private fun loadExisting(file: File, password: CharArray): TlsBundle? {

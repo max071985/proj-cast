@@ -3,6 +3,7 @@ package com.projcast.tv.ui
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -98,7 +99,7 @@ class MainActivity : AppCompatActivity() {
             val next = !prefs.dialEnabled
             runtime.setDialEnabled(next)
             updateDialButton()
-            renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+            diagRefreshSignal.tryEmit(Unit)
             Toast.makeText(
                 this,
                 if (next) "YouTube DIAL Cast enabled" else "YouTube DIAL Cast disabled",
@@ -117,7 +118,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Could not open Install Unknown Apps settings", Toast.LENGTH_LONG).show()
                 }
             }
-            renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+            diagRefreshSignal.tryEmit(Unit)
         }
 
         binding.btnCheckUpdate.setOnClickListener { triggerUpdateCheck() }
@@ -132,7 +133,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val refreshClickListener = View.OnClickListener {
-            renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+            diagRefreshSignal.tryEmit(Unit)
         }
         binding.btnRefresh.setOnClickListener(refreshClickListener)
         binding.btnOnboardingRefresh.setOnClickListener(refreshClickListener)
@@ -151,7 +152,7 @@ class MainActivity : AppCompatActivity() {
             lastOnboardingQrPayload = null
             lastFocusQrPayload = null
             closeQrFocus()
-            renderDiagnostics(runtime.ssdpResponder.stats.value, runtime.loungeClient.status.value)
+            diagRefreshSignal.tryEmit(Unit)
             Toast.makeText(this, "Pairing token & Cast identity reset", Toast.LENGTH_LONG).show()
         }
 
@@ -163,11 +164,44 @@ class MainActivity : AppCompatActivity() {
                     diagRefreshSignal.conflate().collect {
                         val ssdp = runtime.ssdpResponder.stats.value
                         val lounge = runtime.loungeClient.status.value
-                        val diag = withContext(Dispatchers.Default) {
-                            HardwareProbe.collect(this@MainActivity, ssdp, lounge.toPublic())
+                        val pin = runtime.diagServer.currentPairingPin()
+                        val tls = runtime.diagServer.currentTlsBundle()
+                        val (diag, qrBitmaps) = withContext(Dispatchers.Default) {
+                            val collected = HardwareProbe.collect(this@MainActivity, ssdp, lounge.toPublic())
+                            val ip = collected.network.ipv4Address ?: "<no-lan-ip>"
+                            val qrPayload = "projcast://pair?ip=$ip&port=8443&code=$pin&fp=${tls.spkiSha256Hex}"
+                            val bitmaps = if (ip != "<no-lan-ip>") {
+                                Triple(
+                                    if (lastQrUrl != qrPayload) QrCodeGenerator.generate(qrPayload, 260) else null,
+                                    if (lastOnboardingQrPayload != qrPayload) QrCodeGenerator.generate(qrPayload, 480) else null,
+                                    if (lastFocusQrPayload != qrPayload) QrCodeGenerator.generate(qrPayload, 640) else null
+                                )
+                            } else {
+                                null
+                            }
+                            collected to (qrPayload to bitmaps)
                         }
-                        applyDiagnostics(diag, lounge)
+                        applyDiagnostics(diag, lounge, pin, tls.shortFingerprint, qrBitmaps.first, qrBitmaps.second)
                         delay(250L)
+                    }
+                }
+                launch {
+                    var lastPinShown: String? = null
+                    var lastOtaSecShown: Long = -1L
+                    while (true) {
+                        val isIdle = playbackManager.state.value.status == PlaybackState.STATUS_IDLE
+                        if (isIdle) {
+                            val pin = runtime.diagServer.currentPairingPin()
+                            runtime.diagServer.refreshOtaUiState()
+                            val otaSec = runtime.diagServer.otaGate.remainingSeconds()
+                            if (pin != lastPinShown || otaSec != lastOtaSecShown) {
+                                lastPinShown = pin
+                                lastOtaSecShown = otaSec
+                                diagRefreshSignal.tryEmit(Unit)
+                            }
+                        }
+                        val tickMs = if (runtime.diagServer.otaGate.isArmed()) 1_000L else 15_000L
+                        delay(tickMs)
                     }
                 }
                 launch {
@@ -428,17 +462,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderDiagnostics(ssdpStats: SsdpStats, loungeStatus: LoungeStatus) {
-        val diag = HardwareProbe.collect(this, ssdpStats, loungeStatus.toPublic())
-        applyDiagnostics(diag, loungeStatus)
-    }
-
-    private fun applyDiagnostics(diag: DeviceDiagnostics, loungeStatus: LoungeStatus) {
+    private fun applyDiagnostics(
+        diag: DeviceDiagnostics,
+        loungeStatus: LoungeStatus,
+        pin: String,
+        shortFingerprint: String,
+        qrPayload: String,
+        qrBitmaps: Triple<Bitmap?, Bitmap?, Bitmap?>?
+    ) {
         val ip = diag.network.ipv4Address ?: "<no-lan-ip>"
         val baseUrl = "https://$ip:8443"
-        val pin = runtime.diagServer.currentPairingPin()
-        val tls = runtime.diagServer.currentTlsBundle()
-        val qrPayload = "projcast://pair?ip=$ip&port=8443&code=$pin&fp=${tls.spkiSha256Hex}"
         val (appVer, appCode) = getAppVersionPair()
 
         // Onboarding views
@@ -452,33 +485,33 @@ class MainActivity : AppCompatActivity() {
         }
         binding.tvOnboardingDetails.text = buildString {
             appendLine("IPv4    : $ip")
-            appendLine("SPKI    : ${tls.shortFingerprint}")
+            appendLine("SPKI    : $shortFingerprint")
             appendLine("YouTube : $ytSummary")
             append("Version : v$appVer (code $appCode)")
         }
         binding.tvOnboardingVersionLabel.text = "v$appVer ($appCode)"
 
         // Paired status views
-        binding.tvEndpointUrl.text = "Open $baseUrl  |  Code: $pin  |  SPKI: ${tls.shortFingerprint}"
+        binding.tvEndpointUrl.text = "Open $baseUrl  |  Code: $pin  |  SPKI: $shortFingerprint"
         binding.tvSystemSummary.text = formatSystemSummary(diag, loungeStatus)
         binding.tvCodecSummary.text = formatCodecSummary(diag)
 
         // QR Focus overlay views
         binding.tvFocusCode.text = pin
-        binding.tvFocusMeta.text = "IPv4 : $ip\nSPKI : ${tls.shortFingerprint}"
+        binding.tvFocusMeta.text = "IPv4 : $ip\nSPKI : $shortFingerprint"
 
-        if (ip != "<no-lan-ip>") {
-            if (lastQrUrl != qrPayload) {
+        if (qrBitmaps != null) {
+            qrBitmaps.first?.let {
                 lastQrUrl = qrPayload
-                binding.ivQrCode.setImageBitmap(QrCodeGenerator.generate(qrPayload, 260))
+                binding.ivQrCode.setImageBitmap(it)
             }
-            if (lastOnboardingQrPayload != qrPayload) {
+            qrBitmaps.second?.let {
                 lastOnboardingQrPayload = qrPayload
-                binding.ivOnboardingQr.setImageBitmap(QrCodeGenerator.generate(qrPayload, 480))
+                binding.ivOnboardingQr.setImageBitmap(it)
             }
-            if (lastFocusQrPayload != qrPayload) {
+            qrBitmaps.third?.let {
                 lastFocusQrPayload = qrPayload
-                binding.ivFocusQr.setImageBitmap(QrCodeGenerator.generate(qrPayload, 640))
+                binding.ivFocusQr.setImageBitmap(it)
             }
         }
     }

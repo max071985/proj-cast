@@ -63,7 +63,7 @@ class DiscoveryForegroundService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("ProjCast Ready")
-            .setContentText("YouTube Cast & Web Remote active on :8080")
+            .setContentText("Web Remote on :8443 · YouTube Cast ready")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setOngoing(true)
             .setSilent(true)

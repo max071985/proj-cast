@@ -86,10 +86,18 @@ object OtaUpdater {
         }
 
         val pm = context.packageManager
-        val sigFlag = PackageManager.GET_SIGNING_CERTIFICATES
+        @Suppress("DEPRECATION")
+        val legacyCombinedFlag = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
 
-        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, sigFlag)
-            ?: return ApkVerificationResult(false, "Unreadable APK archive.")
+        val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            pm.getPackageArchiveInfo(apkFile.absolutePath, legacyCombinedFlag)
+        } ?: return ApkVerificationResult(false, "Unreadable APK archive.")
 
         if (archiveInfo.packageName != context.packageName) {
             return ApkVerificationResult(
@@ -102,11 +110,11 @@ object OtaUpdater {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 pm.getPackageInfo(
                     context.packageName,
-                    PackageManager.PackageInfoFlags.of(sigFlag.toLong())
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
                 )
             } else {
                 @Suppress("DEPRECATION")
-                pm.getPackageInfo(context.packageName, sigFlag)
+                pm.getPackageInfo(context.packageName, legacyCombinedFlag)
             }
         }.getOrNull() ?: return ApkVerificationResult(false, "Cannot inspect installed package.")
 
@@ -135,7 +143,15 @@ object OtaUpdater {
     }
 
     private fun extractCertDigests(info: PackageInfo): Set<String> {
-        val signatures: Array<Signature>? = info.signingInfo?.apkContentsSigners
+        val signingInfo = info.signingInfo
+        val modernSigners: Array<Signature>? = when {
+            signingInfo == null -> null
+            signingInfo.hasMultipleSigners() -> signingInfo.apkContentsSigners
+            else -> signingInfo.apkContentsSigners?.takeIf { it.isNotEmpty() }
+                ?: signingInfo.signingCertificateHistory?.takeLast(1)?.toTypedArray()
+        }
+        @Suppress("DEPRECATION")
+        val signatures: Array<Signature>? = modernSigners?.takeIf { it.isNotEmpty() } ?: info.signatures
 
         if (signatures.isNullOrEmpty()) return emptySet()
         val md = MessageDigest.getInstance("SHA-256")

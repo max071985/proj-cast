@@ -58,14 +58,17 @@ class MainActivity : ComponentActivity() {
         when (intent?.action) {
             Intent.ACTION_SEND -> {
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                intent.removeExtra(Intent.EXTRA_TEXT)
+                intent.action = null
                 val target = ShareTextExtractor.extractCastTarget(sharedText) ?: return
                 client.stageSharedTarget(target)
             }
             Intent.ACTION_VIEW -> {
-                val payload = PairingQrParser.parse(intent.dataString) ?: return
-                if (client.pairingRequired.value) {
-                    client.pairWithQr(payload)
-                }
+                val dataString = intent.dataString
+                intent.data = null
+                intent.action = null
+                val payload = PairingQrParser.parse(dataString) ?: return
+                client.stageExternalPairPayload(payload)
             }
         }
     }

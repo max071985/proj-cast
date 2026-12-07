@@ -61,6 +61,16 @@ class ServerSecurityTest {
     }
 
     @Test
+    fun `isAllowedSecFetchSite allows same-origin, none, or absent and blocks cross-site`() {
+        assertTrue(ServerSecurity.isAllowedSecFetchSite(null))
+        assertTrue(ServerSecurity.isAllowedSecFetchSite(""))
+        assertTrue(ServerSecurity.isAllowedSecFetchSite("same-origin"))
+        assertTrue(ServerSecurity.isAllowedSecFetchSite("NONE"))
+        assertFalse(ServerSecurity.isAllowedSecFetchSite("cross-site"))
+        assertFalse(ServerSecurity.isAllowedSecFetchSite("same-site"))
+    }
+
+    @Test
     fun `isPrivateOrLoopbackIp validates RFC1918 and loopback literals only`() {
         assertTrue(ServerSecurity.isPrivateOrLoopbackIp("192.168.1.25"))
         assertTrue(ServerSecurity.isPrivateOrLoopbackIp("10.0.0.12"))
@@ -218,6 +228,8 @@ class ServerSecurityTest {
             "https://127.0.0.1/secret",
             "https://192.168.1.1/admin",
             "https://169.254.169.254/latest/meta-data",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:192.168.1.1]/admin",
             "http://example.com/stream.m3u8"
         )) {
             try {
@@ -306,6 +318,7 @@ class ServerSecurityTest {
         assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("2002:c0a8:0101::1")))
         assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("2001:db8::1")))
         assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("2001:0::1")))
+        assertTrue(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("192.88.99.1")))
         assertFalse(MediaNetworkGuard.isBlockedMediaAddress(InetAddress.getByName("2606:2800:220:1:248:1893:25c8:1946")))
     }
 }

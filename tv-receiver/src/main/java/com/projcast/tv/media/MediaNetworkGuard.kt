@@ -19,7 +19,7 @@ object MediaNetworkGuard {
     )
 
     private val ipv4LiteralRegex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
-    private val ipv6LiteralRegex = Regex("^[0-9a-fA-F:]+$")
+    private val ipv6LiteralRegex = Regex("^[0-9a-fA-F:.]+$")
 
     fun isBlockedMediaAddress(address: InetAddress): Boolean {
         if (address.isLoopbackAddress ||
@@ -53,6 +53,7 @@ object MediaNetworkGuard {
             o0 == 172 && o1 in 16..31 -> true                        // 172.16.0.0/12 private
             o0 == 192 && o1 == 0 && o2 == 0 -> true                  // 192.0.0.0/24 IETF protocol
             o0 == 192 && o1 == 0 && o2 == 2 -> true                  // 192.0.2.0/24 TEST-NET-1
+            o0 == 192 && o1 == 88 && o2 == 99 -> true                // 192.88.99.0/24 6to4 relay anycast
             o0 == 192 && o1 == 168 -> true                           // 192.168.0.0/16 private
             o0 == 198 && o1 in 18..19 -> true                        // 198.18.0.0/15 benchmarking
             o0 == 198 && o1 == 51 && o2 == 100 -> true               // 198.51.100.0/24 TEST-NET-2

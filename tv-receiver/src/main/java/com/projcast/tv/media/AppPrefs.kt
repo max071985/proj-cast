@@ -38,6 +38,7 @@ class AppPrefs(context: Context) {
     }
 
     val deviceUuid: String
+        @Synchronized
         get() {
             val existing = prefs.getString(KEY_DEVICE_UUID, null)?.takeIf { it.isNotBlank() }
             if (existing != null) return existing
@@ -73,7 +74,8 @@ class AppPrefs(context: Context) {
         current.removeAll { ServerSecurity.constantTimeEquals(it.tokenHash, hash) }
         current.add(SessionRecord(tokenHash = hash, createdAtMs = now, lastUsedAtMs = now))
         while (current.size > MAX_SESSION_TOKENS) {
-            current.removeAt(0)
+            val lruIdx = current.indices.minByOrNull { current[it].lastUsedAtMs } ?: 0
+            current.removeAt(lruIdx)
         }
         cachedSessions = current
         _pairedClientCount.value = current.size
@@ -148,6 +150,7 @@ class AppPrefs(context: Context) {
         return records
     }
 
+    @Synchronized
     fun resetPairingIdentity() {
         val nextUuid = UUID.randomUUID().toString()
         prefs.edit()

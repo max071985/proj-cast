@@ -78,6 +78,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -113,6 +114,8 @@ fun CompanionScreen(client: ProjectorClient) {
     val connStatus by client.connectionStatus.collectAsState()
     val pairingRequired by client.pairingRequired.collectAsState()
     val pendingCertFingerprint by client.pendingCertFingerprint.collectAsState()
+    val pendingCertIp by client.pendingCertIp.collectAsState()
+    val pendingPairPayload by client.pendingPairPayload.collectAsState()
     val isPairing by client.isPairing.collectAsState()
     val pendingShareTarget by client.pendingShareTarget.collectAsState()
     val state by client.playbackState.collectAsState()
@@ -269,6 +272,7 @@ fun CompanionScreen(client: ProjectorClient) {
                         projectorIp = projectorIp,
                         connStatus = connStatus,
                         certFingerprint = pendingCertFingerprint,
+                        certIp = pendingCertIp,
                         isPairing = isPairing,
                         updateBusyLabel = updateBusyLabel,
                         onScanQr = { openQrScanner() },
@@ -351,6 +355,34 @@ fun CompanionScreen(client: ProjectorClient) {
             },
             dismissButton = {
                 TextButton(onClick = { client.dismissSharedTarget() }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (pendingPairPayload != null) {
+        val payload = pendingPairPayload!!
+        val fpText = payload.certFingerprint?.let { ProjectorTls.formatShortFingerprint(it) }
+            ?: "Unpinned (TOFU on connect)"
+        val replaceNote = if (!pairingRequired) "\nThis will replace your currently paired projector." else ""
+        AlertDialog(
+            onDismissRequest = { client.dismissExternalPairPayload() },
+            title = { Text("Pair with Projector?") },
+            text = {
+                Text(
+                    "An external link requested pairing with:\n" +
+                        "IP: ${payload.ip}:${payload.port}\n" +
+                        "SPKI: $fpText$replaceNote"
+                )
+            },
+            confirmButton = {
+                Button(onClick = { client.confirmExternalPairPayload() }) {
+                    Text("Pair")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { client.dismissExternalPairPayload() }) {
                     Text("Cancel")
                 }
             }
@@ -930,6 +962,7 @@ private fun PairingOnboardingScreen(
     projectorIp: String?,
     connStatus: ConnectionStatus,
     certFingerprint: String?,
+    certIp: String?,
     isPairing: Boolean,
     updateBusyLabel: String?,
     onScanQr: () -> Unit,
@@ -1101,7 +1134,7 @@ private fun PairingOnboardingScreen(
                     }
                 }
 
-                if (!certFingerprint.isNullOrBlank()) {
+                if (!certFingerprint.isNullOrBlank() && ipText.trim() == certIp) {
                     Text(
                         text = "SPKI: ${ProjectorTls.formatShortFingerprint(certFingerprint)}",
                         style = MaterialTheme.typography.labelMedium,
@@ -1187,7 +1220,7 @@ private fun SettingsBottomSheet(
 ) {
     var ipText by remember(currentIp) { mutableStateOf(currentIp) }
     var pinText by remember { mutableStateOf("") }
-    var maxHeight by remember(config) { mutableStateOf(config?.maxHeight ?: 1080) }
+    var maxHeight by remember(config) { mutableIntStateOf(config?.maxHeight ?: 1080) }
     var clientId by remember(config) { mutableStateOf(config?.twitchClientId.orEmpty()) }
     var sha256 by remember(config) { mutableStateOf(config?.twitchSha256Hash.orEmpty()) }
     var showAdvanced by remember { mutableStateOf(false) }

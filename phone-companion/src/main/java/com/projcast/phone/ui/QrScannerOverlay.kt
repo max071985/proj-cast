@@ -298,11 +298,16 @@ private class QrCameraController(
     private val onDecoded: (PairingQrPayload) -> Unit
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+    private val cameraLock = Any()
+
+    @Volatile
+    private var cameraActive: Boolean = false
     private var bgThread: HandlerThread? = null
     private var bgHandler: Handler? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
+    private var previewSurface: Surface? = null
     private var imageReader: ImageReader? = null
     private var previewSize: Size = Size(1280, 720)
     private var sensorOrientation: Int = 90
@@ -326,6 +331,9 @@ private class QrCameraController(
         }
 
         ensureBackgroundThread()
+        synchronized(cameraLock) {
+            cameraActive = true
+        }
 
         val selected = selectBackCamera(manager)
         if (selected == null) {
@@ -387,18 +395,32 @@ private class QrCameraController(
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
-                    cameraDevice = camera
+                    synchronized(cameraLock) {
+                        if (!cameraActive) {
+                            camera.close()
+                            return
+                        }
+                        cameraDevice = camera
+                    }
                     createCaptureSession(camera, textureView)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
+                    synchronized(cameraLock) {
+                        camera.close()
+                        if (cameraDevice === camera) {
+                            cameraDevice = null
+                        }
+                    }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    cameraDevice = null
+                    synchronized(cameraLock) {
+                        camera.close()
+                        if (cameraDevice === camera) {
+                            cameraDevice = null
+                        }
+                    }
                     mainHandler.post { onError("Unable to open camera (error $error).") }
                 }
             }, bgHandler)
@@ -450,13 +472,18 @@ private class QrCameraController(
     }
 
     fun stopCamera() {
-        runCatching { captureSession?.close() }
-        captureSession = null
-        previewRequestBuilder = null
-        runCatching { cameraDevice?.close() }
-        cameraDevice = null
-        runCatching { imageReader?.close() }
-        imageReader = null
+        synchronized(cameraLock) {
+            cameraActive = false
+            runCatching { captureSession?.close() }
+            captureSession = null
+            previewRequestBuilder = null
+            runCatching { cameraDevice?.close() }
+            cameraDevice = null
+            runCatching { imageReader?.close() }
+            imageReader = null
+            runCatching { previewSurface?.release() }
+            previewSurface = null
+        }
     }
 
     fun release() {
@@ -469,12 +496,23 @@ private class QrCameraController(
     private fun createCaptureSession(camera: CameraDevice, textureView: TextureView) {
         val surfaceTexture = textureView.surfaceTexture ?: return
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
-        val previewSurface = Surface(surfaceTexture)
-        val analysisSurface = imageReader?.surface ?: return
+        val surface = Surface(surfaceTexture)
+        val analysisSurface = synchronized(cameraLock) {
+            if (!cameraActive || cameraDevice !== camera) {
+                surface.release()
+                return
+            }
+            previewSurface?.release()
+            previewSurface = surface
+            imageReader?.surface
+        } ?: run {
+            surface.release()
+            return
+        }
 
         try {
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(previewSurface)
+                addTarget(surface)
                 addTarget(analysisSurface)
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -486,11 +524,16 @@ private class QrCameraController(
 
             @Suppress("DEPRECATION")
             camera.createCaptureSession(
-                listOf(previewSurface, analysisSurface),
+                listOf(surface, analysisSurface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
-                        captureSession = session
+                        synchronized(cameraLock) {
+                            if (!cameraActive || cameraDevice !== camera) {
+                                runCatching { session.close() }
+                                return
+                            }
+                            captureSession = session
+                        }
                         runCatching {
                             session.setRepeatingRequest(builder.build(), null, bgHandler)
                         }

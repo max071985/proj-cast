@@ -3,6 +3,7 @@ package com.projcast.tv.diag
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -40,7 +41,7 @@ sealed class UpdateCheckResult {
         val latestTag: String,
         val assetName: String,
         val downloadUrl: String,
-        val expectedSha256Hex: String?,
+        val expectedSha256Hex: String,
         val sizeBytes: Long
     ) : UpdateCheckResult()
 
@@ -58,15 +59,16 @@ object GitHubReleaseUpdater {
     const val GITHUB_OWNER = "max071985"
     const val GITHUB_REPO = "proj-cast"
     const val LATEST_RELEASE_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+    const val EXPECTED_DOWNLOAD_PREFIX = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/download/"
     private const val MAX_METADATA_BYTES = 256L * 1024L
     private const val MAX_SHA256SUMS_BYTES = 64L * 1024L
 
     private val json = Json { ignoreUnknownKeys = true }
-    private val githubUserContentRegex = Regex("^[a-z0-9-]+\\.githubusercontent\\.com$")
     private val allowedExactHosts = setOf(
         "api.github.com",
         "github.com",
         "objects.githubusercontent.com",
+        "objects-origin.githubusercontent.com",
         "release-assets.githubusercontent.com",
         "github-releases.githubusercontent.com"
     )
@@ -74,7 +76,11 @@ object GitHubReleaseUpdater {
     internal fun isAllowedGitHubHost(host: String): Boolean {
         val clean = host.trim().lowercase()
         if (clean.isEmpty()) return false
-        return clean in allowedExactHosts || githubUserContentRegex.matches(clean)
+        return clean in allowedExactHosts
+    }
+
+    internal fun isAllowedReleaseAssetUrl(url: String): Boolean {
+        return url.trim().startsWith(EXPECTED_DOWNLOAD_PREFIX, ignoreCase = true)
     }
 
     internal fun parseSemVer(raw: String): Triple<Int, Int, Int>? {
@@ -105,7 +111,7 @@ object GitHubReleaseUpdater {
         val candidates = assets.filter { asset ->
             asset.name.endsWith(".apk", ignoreCase = true) &&
                 (asset.size == 0L || asset.size in OtaUpdater.MIN_APK_BYTES..OtaUpdater.MAX_APK_BYTES) &&
-                asset.browserDownloadUrl.startsWith("https://", ignoreCase = true) &&
+                isAllowedReleaseAssetUrl(asset.browserDownloadUrl) &&
                 asset.name.contains("tv", ignoreCase = true)
         }
         return candidates.firstOrNull { it.name.equals("tv-receiver-release.apk", ignoreCase = true) }
@@ -216,7 +222,7 @@ object GitHubReleaseUpdater {
             if (expectedSha == null) {
                 val sumsAsset = release.assets.firstOrNull {
                     it.name.equals("SHA256SUMS.txt", ignoreCase = true) &&
-                        it.browserDownloadUrl.startsWith("https://", ignoreCase = true) &&
+                        isAllowedReleaseAssetUrl(it.browserDownloadUrl) &&
                         it.size <= MAX_SHA256SUMS_BYTES
                 }
                 if (sumsAsset != null) {
@@ -234,6 +240,12 @@ object GitHubReleaseUpdater {
                 }
             }
 
+            if (expectedSha == null) {
+                return@runCatching UpdateCheckResult.Error(
+                    "Release ${release.tagName} is missing SHA-256 verification digest"
+                )
+            }
+
             UpdateCheckResult.UpdateAvailable(
                 currentVersion = currentVersionName,
                 latestTag = release.tagName,
@@ -243,6 +255,7 @@ object GitHubReleaseUpdater {
                 sizeBytes = apkAsset.size
             )
         }.getOrElse { t ->
+            if (t is CancellationException) throw t
             UpdateCheckResult.Error("${t.javaClass.simpleName}: ${t.message}")
         }
     }
@@ -256,6 +269,12 @@ object GitHubReleaseUpdater {
         if (tempFile.exists()) tempFile.delete()
 
         runCatching {
+            if (!isAllowedReleaseAssetUrl(update.downloadUrl)) {
+                return@runCatching UpdateDownloadResult(false, error = "Blocked non-release download URL")
+            }
+            if (!ServerSecurity.isValidSha256Hex(update.expectedSha256Hex)) {
+                return@runCatching UpdateDownloadResult(false, error = "Missing or invalid expected SHA-256 digest")
+            }
             val client = buildPinnedGitHubClient(baseClient)
             val req = Request.Builder()
                 .url(update.downloadUrl)
@@ -291,9 +310,7 @@ object GitHubReleaseUpdater {
             }
 
             val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-            if (update.expectedSha256Hex != null &&
-                !ServerSecurity.constantTimeEquals(actualSha256, update.expectedSha256Hex)
-            ) {
+            if (!ServerSecurity.constantTimeEquals(actualSha256, update.expectedSha256Hex)) {
                 tempFile.delete()
                 return@runCatching UpdateDownloadResult(false, error = "APK SHA-256 checksum mismatch")
             }
@@ -313,6 +330,7 @@ object GitHubReleaseUpdater {
             UpdateDownloadResult(true, file = targetFile)
         }.getOrElse { t ->
             if (tempFile.exists()) tempFile.delete()
+            if (t is CancellationException) throw t
             UpdateDownloadResult(false, error = "${t.javaClass.simpleName}: ${t.message}")
         }
     }

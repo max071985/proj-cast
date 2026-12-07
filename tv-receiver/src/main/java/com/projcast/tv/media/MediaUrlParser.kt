@@ -13,7 +13,7 @@ object MediaUrlParser {
 
     private val bareChannelRegex = Regex("^[a-zA-Z0-9_]{2,25}$")
     private val youtubeIdRegex = Regex("^[a-zA-Z0-9_-]{11}$")
-    private val digitsRegex = Regex("^\\d+$")
+    private val digitsRegex = Regex("^\\d{1,20}$")
 
     fun parse(rawInput: String): ParsedMediaTarget? {
         val trimmed = rawInput.trim()
@@ -31,6 +31,8 @@ object MediaUrlParser {
 
         val normalized = if (trimmed.contains("://")) trimmed else "https://$trimmed"
         val uri = runCatching { URI(normalized) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "https" && scheme != "http") return null
         if (!uri.userInfo.isNullOrEmpty()) return null
         val host = uri.host?.lowercase()?.removePrefix("www.")?.removePrefix("m.") ?: return null
         val pathSegments = (uri.path ?: "").split('/').filter { it.isNotBlank() }
@@ -65,12 +67,10 @@ object MediaUrlParser {
             host == "twitch.tv" -> {
                 if (pathSegments.size >= 2 && pathSegments[0].equals("videos", ignoreCase = true)) {
                     val vodId = pathSegments[1]
-                    if (digitsRegex.matches(vodId)) {
-                        return ParsedMediaTarget.TwitchVod(vodId)
-                    }
+                    return if (digitsRegex.matches(vodId)) ParsedMediaTarget.TwitchVod(vodId) else null
                 }
                 val channel = pathSegments.firstOrNull()?.lowercase() ?: return null
-                if (bareChannelRegex.matches(channel) && channel !in setOf("directory", "downloads", "settings")) {
+                if (bareChannelRegex.matches(channel) && channel !in setOf("directory", "downloads", "settings", "videos")) {
                     return ParsedMediaTarget.TwitchLive(channel)
                 }
             }

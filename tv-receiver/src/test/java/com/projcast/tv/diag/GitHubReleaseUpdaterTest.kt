@@ -33,8 +33,21 @@ class GitHubReleaseUpdaterTest {
 
         assertFalse(GitHubReleaseUpdater.isAllowedGitHubHost("evil-github.com"))
         assertFalse(GitHubReleaseUpdater.isAllowedGitHubHost("github.com.attacker.tld"))
+        assertFalse(GitHubReleaseUpdater.isAllowedGitHubHost("raw.githubusercontent.com"))
+        assertFalse(GitHubReleaseUpdater.isAllowedGitHubHost("gist.githubusercontent.com"))
         assertFalse(GitHubReleaseUpdater.isAllowedGitHubHost("192.168.1.50"))
         assertFalse(GitHubReleaseUpdater.isAllowedGitHubHost("127.0.0.1"))
+
+        assertTrue(
+            GitHubReleaseUpdater.isAllowedReleaseAssetUrl(
+                "https://github.com/max071985/proj-cast/releases/download/v0.6.0/tv-receiver-release.apk"
+            )
+        )
+        assertFalse(
+            GitHubReleaseUpdater.isAllowedReleaseAssetUrl(
+                "https://github.com/evil/proj-cast/releases/download/v0.6.0/tv-receiver-release.apk"
+            )
+        )
     }
 
     @Test

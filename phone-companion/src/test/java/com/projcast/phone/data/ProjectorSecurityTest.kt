@@ -6,6 +6,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.security.KeyPairGenerator
 import java.security.SecureRandom
@@ -23,6 +24,13 @@ class ProjectorSecurityTest {
 
         val pinned = ProjectorTls.createPinnedClient(OkHttpClient(), hex)
         assertNotNull(pinned.sslSocketFactory)
+
+        try {
+            ProjectorTls.createPinnedClient(OkHttpClient(), "not-a-valid-pin")
+            fail("Expected IllegalArgumentException for malformed pin")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
     }
 
     @Test

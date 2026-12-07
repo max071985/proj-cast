@@ -4,6 +4,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -79,13 +80,29 @@ object SecretStore {
         return null
     }
 
+    @Synchronized
+    private fun resetMasterKey(): SecretKey {
+        cachedMasterKey = null
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
+        }
+        return getOrCreateMasterKey()
+    }
+
     fun putSecret(prefs: SharedPreferences, key: String, value: String?) {
         if (value.isNullOrBlank()) {
             prefs.edit().remove(key).apply()
             return
         }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+        try {
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateMasterKey())
+        } catch (_: GeneralSecurityException) {
+            cipher.init(Cipher.ENCRYPT_MODE, resetMasterKey())
+        }
         cipher.updateAAD(key.toByteArray(Charsets.UTF_8))
         val iv = cipher.iv
         val ciphertext = cipher.doFinal(value.toByteArray(Charsets.UTF_8))

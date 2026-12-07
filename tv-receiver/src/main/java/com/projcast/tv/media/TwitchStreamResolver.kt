@@ -13,6 +13,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.URLEncoder
 import kotlin.random.Random
 
@@ -125,7 +128,7 @@ class TwitchStreamResolver(
 
             try {
                 httpClient.newCall(request).execute().use { resp ->
-                    val respText = resp.body?.string().orEmpty()
+                    val respText = readBoundedUtf8(resp, 128 * 1024)
                     if (!resp.isSuccessful) {
                         lastError = "GQL HTTP ${resp.code} ($profile)"
                         return@use
@@ -150,6 +153,23 @@ class TwitchStreamResolver(
         }
 
         throw IllegalStateException(lastError ?: "Failed to obtain Twitch PlaybackAccessToken")
+    }
+
+    private fun readBoundedUtf8(resp: Response, maxBytes: Int): String {
+        val src = resp.body?.source() ?: return ""
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = src.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw IOException("Twitch GQL response exceeded $maxBytes byte limit")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     companion object {
