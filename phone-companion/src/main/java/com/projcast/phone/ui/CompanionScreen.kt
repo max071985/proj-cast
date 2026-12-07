@@ -99,6 +99,7 @@ import com.projcast.phone.data.ProjectorClient
 import com.projcast.phone.data.ProjectorTls
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,6 +110,7 @@ fun CompanionScreen(client: ProjectorClient) {
     val pendingCertFingerprint by client.pendingCertFingerprint.collectAsState()
     val pendingShareTarget by client.pendingShareTarget.collectAsState()
     val state by client.playbackState.collectAsState()
+    val volumePercent by client.uiVolumePercent.collectAsState()
     val favorites by client.favorites.collectAsState()
     val config by client.config.collectAsState()
 
@@ -193,8 +195,11 @@ fun CompanionScreen(client: ProjectorClient) {
             ) {
                 NowPlayingCard(
                     state = state,
+                    volumePercent = volumePercent,
                     connected = connStatus == ConnectionStatus.CONNECTED,
-                    onControl = { action, value -> client.sendControl(action, value) }
+                    onControl = { action, value -> client.sendControl(action, value) },
+                    onVolumeDrag = { client.onVolumeDrag(it) },
+                    onVolumeCommit = { client.onVolumeCommit(it) }
                 )
 
                 if (pairingRequired && !projectorIp.isNullOrBlank()) {
@@ -390,12 +395,16 @@ private fun ConnectionPill(
 @Composable
 private fun NowPlayingCard(
     state: PlaybackState,
+    volumePercent: Int,
     connected: Boolean,
-    onControl: (String, Long?) -> Unit
+    onControl: (String, Long?) -> Unit,
+    onVolumeDrag: (Int) -> Unit,
+    onVolumeCommit: (Int) -> Unit
 ) {
     val isIdle = state.status == PlaybackState.STATUS_IDLE
-    var volSlider by remember(state.volumePercent) { mutableFloatStateOf(state.volumePercent.toFloat()) }
     var isDraggingVol by remember { mutableStateOf(false) }
+    var dragVolFloat by remember { mutableFloatStateOf(volumePercent.toFloat()) }
+    val displayedVolFloat = if (isDraggingVol) dragVolFloat else volumePercent.toFloat()
 
     Card(
         shape = RoundedCornerShape(22.dp),
@@ -635,20 +644,22 @@ private fun NowPlayingCard(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Slider(
-                    value = if (isDraggingVol) volSlider else state.volumePercent.toFloat(),
-                    onValueChange = {
+                    value = displayedVolFloat,
+                    onValueChange = { next ->
                         isDraggingVol = true
-                        volSlider = it
+                        dragVolFloat = next
+                        onVolumeDrag(next.roundToInt())
                     },
                     onValueChangeFinished = {
+                        val committed = dragVolFloat.roundToInt()
                         isDraggingVol = false
-                        onControl("volume", volSlider.toLong())
+                        onVolumeCommit(committed)
                     },
                     valueRange = 0f..100f,
                     modifier = Modifier.weight(1f)
                 )
                 Text(
-                    text = "${(if (isDraggingVol) volSlider else state.volumePercent.toFloat()).toInt()}%",
+                    text = "${displayedVolFloat.roundToInt()}%",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.width(40.dp)

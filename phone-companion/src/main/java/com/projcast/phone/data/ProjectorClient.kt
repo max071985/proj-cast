@@ -1,6 +1,7 @@
 package com.projcast.phone.data
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -72,6 +73,11 @@ class ProjectorClient(context: Context) {
     private val _playbackState = MutableStateFlow(PlaybackState())
     val playbackState: StateFlow<PlaybackState> = _playbackState.asStateFlow()
 
+    private val volumeSync = VolumeSyncController()
+
+    private val _uiVolumePercent = MutableStateFlow(100)
+    val uiVolumePercent: StateFlow<Int> = _uiVolumePercent.asStateFlow()
+
     private val _favorites = MutableStateFlow(prefs.favoriteChannels)
     val favorites: StateFlow<List<String>> = _favorites.asStateFlow()
 
@@ -85,6 +91,14 @@ class ProjectorClient(context: Context) {
     private var discoveryJob: Job? = null
     private var reconnectJob: Job? = null
     private var pendingCastTarget: String? = null
+    private var pendingWsVolumeJob: Job? = null
+    private var volumeCommitJob: Job? = null
+
+    @Volatile
+    private var lastWsVolumeSentAtMs: Long = 0L
+
+    @Volatile
+    private var lastWsVolumeSentValue: Int = -1
 
     private fun getPinnedClient(): OkHttpClient? {
         val fp = prefs.certFingerprint?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
@@ -367,7 +381,10 @@ class ProjectorClient(context: Context) {
                     } else {
                         val body = resp.body?.string().orEmpty()
                         runCatching { json.decodeFromString<PlaybackState>(body) }
-                            .onSuccess { _playbackState.value = it }
+                            .onSuccess {
+                                _playbackState.value = it
+                                _uiVolumePercent.value = volumeSync.onRemoteVolume(it.volumePercent)
+                            }
                     }
                 }
             }.onFailure {
@@ -396,12 +413,137 @@ class ProjectorClient(context: Context) {
         }
     }
 
+    fun onVolumeDrag(percent: Int) {
+        val (_, target) = volumeSync.onDrag(percent)
+        _uiVolumePercent.value = target
+        volumeCommitJob?.cancel()
+        scheduleThrottledWsVolumePreview(target)
+    }
+
+    fun onVolumeCommit(percent: Int) {
+        pendingWsVolumeJob?.cancel()
+        val (commitRev, target) = volumeSync.onCommitStart(percent)
+        _uiVolumePercent.value = target
+        commitVolumeToProjector(commitRev, target, debounceMs = 0L)
+    }
+
     fun adjustVolumeBy(deltaPercent: Int): Boolean {
         if (_connectionStatus.value != ConnectionStatus.CONNECTED) return false
-        val next = (_playbackState.value.volumePercent + deltaPercent).coerceIn(0, 100)
-        _playbackState.value = _playbackState.value.copy(volumePercent = next)
-        sendControl("volume", next.toLong())
+        val (commitRev, target) = volumeSync.onStep(deltaPercent)
+        _uiVolumePercent.value = target
+        scheduleThrottledWsVolumePreview(target)
+        commitVolumeToProjector(commitRev, target, debounceMs = VOLUME_KEY_COMMIT_DEBOUNCE_MS)
         return true
+    }
+
+    private fun scheduleThrottledWsVolumePreview(target: Int) {
+        if (target == lastWsVolumeSentValue) return
+        val elapsed = System.currentTimeMillis() - lastWsVolumeSentAtMs
+        if (elapsed >= VOLUME_PREVIEW_THROTTLE_MS) {
+            pendingWsVolumeJob?.cancel()
+            sendWsVolumeNow(target)
+        } else {
+            pendingWsVolumeJob?.cancel()
+            pendingWsVolumeJob = scope.launch {
+                delay(VOLUME_PREVIEW_THROTTLE_MS - elapsed)
+                sendWsVolumeNow(target)
+            }
+        }
+    }
+
+    private fun sendWsVolumeNow(value: Int) {
+        val ws = webSocket ?: return
+        if (_connectionStatus.value != ConnectionStatus.CONNECTED) return
+        val msg = json.encodeToString(ControlRequest("volume", value.toLong()))
+        if (ws.send(msg)) {
+            lastWsVolumeSentAtMs = System.currentTimeMillis()
+            lastWsVolumeSentValue = value
+        }
+    }
+
+    private fun commitVolumeToProjector(commitRev: Long, target: Int, debounceMs: Long) {
+        volumeCommitJob?.cancel()
+        volumeCommitJob = scope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            val ip = _projectorIp.value
+            val pinned = getPinnedClient()
+            val url = ip?.let { buildApiUrl(it, "api", "control") }
+            val reqBuilder = url?.let { authorizedRequest(it) }
+            if (ip == null || pinned == null || reqBuilder == null ||
+                _connectionStatus.value != ConnectionStatus.CONNECTED
+            ) {
+                handleVolumeCommitFailure(commitRev, "Volume update failed: projector not connected")
+                return@launch
+            }
+
+            val callClient = pinned.newBuilder()
+                .callTimeout(4, TimeUnit.SECONDS)
+                .build()
+            try {
+                val msg = json.encodeToString(ControlRequest("volume", target.toLong()))
+                val req = reqBuilder.post(msg.toRequestBody(jsonMediaType)).build()
+                callClient.newCall(req).execute().use { resp ->
+                    when {
+                        resp.code == 401 -> {
+                            handleUnauthorized()
+                            handleVolumeCommitFailure(commitRev, "Volume update failed: pairing required")
+                        }
+                        !resp.isSuccessful -> {
+                            handleVolumeCommitFailure(commitRev, "Volume update failed (HTTP ${resp.code})")
+                        }
+                        else -> {
+                            val body = resp.body?.string().orEmpty()
+                            val serverState = runCatching {
+                                json.decodeFromString<PlaybackState>(body)
+                            }.getOrNull()
+                            if (serverState == null) {
+                                handleVolumeCommitFailure(
+                                    commitRev,
+                                    "Volume update failed: invalid projector response"
+                                )
+                            } else {
+                                _playbackState.value = serverState
+                                when (
+                                    val outcome = volumeSync.onCommitSucceeded(
+                                        commitRev,
+                                        target,
+                                        serverState.volumePercent
+                                    )
+                                ) {
+                                    is VolumeSyncController.CommitOutcome.Settled -> {
+                                        lastWsVolumeSentValue = target
+                                    }
+                                    is VolumeSyncController.CommitOutcome.Desynced -> {
+                                        _uiVolumePercent.value = outcome.projectorPercent
+                                        lastWsVolumeSentValue = outcome.projectorPercent
+                                        _snackbarMessage.tryEmit(
+                                            "Volume out of sync with projector — set to ${outcome.projectorPercent}%"
+                                        )
+                                    }
+                                    is VolumeSyncController.CommitOutcome.Stale,
+                                    is VolumeSyncController.CommitOutcome.FailedReverted -> Unit
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                handleVolumeCommitFailure(commitRev, "Failed to update projector volume")
+            }
+        }
+    }
+
+    private fun handleVolumeCommitFailure(commitRev: Long, reason: String) {
+        val outcome = volumeSync.onCommitFailed(commitRev)
+        if (outcome is VolumeSyncController.CommitOutcome.FailedReverted) {
+            _uiVolumePercent.value = outcome.revertedPercent
+            lastWsVolumeSentValue = outcome.revertedPercent
+            _snackbarMessage.tryEmit("$reason — set to ${outcome.revertedPercent}%")
+        }
     }
 
     fun refreshFavorites() {
@@ -580,6 +722,7 @@ class ProjectorClient(context: Context) {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 _connectionStatus.value = ConnectionStatus.CONNECTED
                 _pairingRequired.value = false
+                volumeSync.onReconnected()
                 pendingCastTarget?.let { target ->
                     pendingCastTarget = null
                     play(target)
@@ -588,7 +731,10 @@ class ProjectorClient(context: Context) {
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 runCatching { json.decodeFromString<PlaybackState>(text) }
-                    .onSuccess { _playbackState.value = it }
+                    .onSuccess {
+                        _playbackState.value = it
+                        _uiVolumePercent.value = volumeSync.onRemoteVolume(it.volumePercent)
+                    }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -627,12 +773,16 @@ class ProjectorClient(context: Context) {
     fun close() {
         discoveryJob?.cancel()
         reconnectJob?.cancel()
+        pendingWsVolumeJob?.cancel()
+        volumeCommitJob?.cancel()
         webSocket?.close(1000, "app closed")
         scope.cancel()
     }
 
     companion object {
         const val HTTPS_PORT = 8443
+        const val VOLUME_PREVIEW_THROTTLE_MS = 80L
+        const val VOLUME_KEY_COMMIT_DEBOUNCE_MS = 250L
         private val twitchChannelRegex = Regex("^[a-z0-9_]{2,25}$")
         private val twitchUrlRegex = Regex(
             """^(?:https?://)?(?:(?:www|m)\.)?twitch\.tv/([a-zA-Z0-9_]{2,25})(?:[/?#].*)?$""",
