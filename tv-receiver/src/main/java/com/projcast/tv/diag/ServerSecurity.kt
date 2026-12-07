@@ -18,6 +18,18 @@ object ServerSecurity {
     private val ipv4LiteralRegex = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     private val ipv6LiteralRegex = Regex("^[0-9a-fA-F:]+$")
     private val otaAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".toCharArray()
+    private val ALLOWED_DIAL_ORIGINS = setOf(
+        "package:com.google.android.youtube",
+        "package:com.google.android.apps.youtube.music",
+        "package:com.google.android.apps.youtube.kids",
+        "package:com.google.android.youtube.tv",
+        "package:com.google.ios.youtube",
+        "https://www.youtube.com",
+        "https://m.youtube.com",
+        "https://music.youtube.com",
+        "https://tv.youtube.com",
+        "https://youtube.com"
+    )
 
     fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
@@ -128,6 +140,12 @@ object ServerSecurity {
         scheme: String = "http"
     ): Boolean {
         return isAllowedOriginHeader(originHeader, listOfNotNull(allowedLanIp), scheme, port)
+    }
+
+    fun isAllowedDialOriginHeader(originHeader: String?): Boolean {
+        val normalized = originHeader?.trim()?.lowercase()
+        if (normalized.isNullOrEmpty()) return true
+        return normalized in ALLOWED_DIAL_ORIGINS
     }
 
     fun isPrivateOrLoopbackIp(rawIp: String?): Boolean {

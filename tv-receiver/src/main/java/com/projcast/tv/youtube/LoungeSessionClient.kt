@@ -193,10 +193,13 @@ class LoungeSessionClient(
                     activeToken!!
                 }
 
+                val pairingCode = runCatching { fetchPairingCode(screenId, token) }.getOrNull()
+
                 _status.update {
                     it.copy(
                         screenId = screenId,
                         loungeToken = token,
+                        pairingCode = pairingCode ?: it.pairingCode,
                         lastError = null
                     )
                 }

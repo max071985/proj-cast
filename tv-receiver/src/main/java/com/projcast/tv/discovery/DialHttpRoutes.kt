@@ -53,14 +53,12 @@ fun Route.registerDialRoutes(
             return
         }
         val status = loungeClient.status.value
-        val isActiveSession = status.connectedClients > 0 ||
-            playbackManager.state.value.sourceType == "YOUTUBE"
-        // Never expose screenId or loungeToken over unauthenticated LAN HTTP
+        val isRunning = status.connected && !status.screenId.isNullOrBlank()
         val xml = DialXmlBuilder.buildYouTubeAppStatus(
             deviceUuid = prefs.deviceUuid,
-            screenId = null,
-            loungeToken = null,
-            isRunning = isActiveSession
+            screenId = if (isRunning) status.screenId else null,
+            loungeToken = if (isRunning) status.loungeToken else null,
+            isRunning = isRunning
         )
         call.respondText(xml, ContentType.Application.Xml, HttpStatusCode.OK)
     }

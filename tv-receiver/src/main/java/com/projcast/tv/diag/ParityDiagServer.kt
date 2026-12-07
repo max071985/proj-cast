@@ -8,6 +8,7 @@ import com.projcast.tv.player.PlaybackState
 import com.projcast.tv.youtube.LoungeSessionClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.ApplicationCall
@@ -22,6 +23,7 @@ import io.ktor.server.netty.Netty
 import io.ktor.server.netty.NettyApplicationEngine
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.request.header
+import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
@@ -365,8 +367,7 @@ class ParityDiagServer(
                 val origin = call.request.header(HttpHeaders.Origin)
 
                 if (!HardwareProbe.isLocalSubnetOrLoopback(remoteIp, interfaces) ||
-                    !ServerSecurity.isAllowedHostHeader(host, lanIps, connectorPort) ||
-                    !ServerSecurity.isAllowedOriginHeader(origin, lanIps, connectorScheme, connectorPort)
+                    !ServerSecurity.isAllowedHostHeader(host, lanIps, connectorPort)
                 ) {
                     call.respond(HttpStatusCode.Forbidden, "Forbidden")
                     finish()
@@ -385,11 +386,28 @@ class ParityDiagServer(
                         finish()
                         return@intercept
                     }
-                    if (!origin.isNullOrBlank()) {
+                    if (!ServerSecurity.isAllowedDialOriginHeader(origin)) {
                         call.respond(HttpStatusCode.Forbidden, "Origin not allowed on DIAL")
                         finish()
                         return@intercept
                     }
+                    if (!origin.isNullOrBlank()) {
+                        call.response.header(HttpHeaders.AccessControlAllowOrigin, origin.trim())
+                        call.response.header(HttpHeaders.AccessControlAllowMethods, "GET, POST, DELETE, OPTIONS")
+                        call.response.header(HttpHeaders.AccessControlAllowHeaders, "Content-Type")
+                        call.response.header(HttpHeaders.Vary, "Origin")
+                    }
+                    if (call.request.httpMethod == HttpMethod.Options) {
+                        call.respond(HttpStatusCode.NoContent, "")
+                        finish()
+                        return@intercept
+                    }
+                    return@intercept
+                }
+
+                if (!ServerSecurity.isAllowedOriginHeader(origin, lanIps, connectorScheme, connectorPort)) {
+                    call.respond(HttpStatusCode.Forbidden, "Forbidden")
+                    finish()
                     return@intercept
                 }
 

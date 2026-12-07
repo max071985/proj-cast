@@ -19,6 +19,7 @@ import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
+import java.net.NetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 
 class SsdpDialResponder(
@@ -56,11 +57,14 @@ class SsdpDialResponder(
 
             try {
                 val group = InetAddress.getByName("239.255.255.250")
+                val groupAddr = InetSocketAddress(group, 1900)
                 val socket = MulticastSocket(null).apply {
                     reuseAddress = true
                     bind(InetSocketAddress(1900))
-                    @Suppress("DEPRECATION")
-                    joinGroup(group)
+                    if (!joinLanInterfaces(this, groupAddr, activeInterfacesProvider())) {
+                        @Suppress("DEPRECATION")
+                        joinGroup(group)
+                    }
                 }
                 multicastSocket = socket
                 _stats.update { it.copy(socketBound = true, error = null) }
@@ -197,6 +201,21 @@ class SsdpDialResponder(
 
     companion object {
         private const val MAX_TRACKED_IPS = 512
+
+        private fun joinLanInterfaces(
+            socket: MulticastSocket,
+            groupAddr: InetSocketAddress,
+            interfaces: List<ActiveLanInterface>
+        ): Boolean {
+            var joinedAny = false
+            for (ifaceName in interfaces.map { it.name }.distinct()) {
+                val netIf = runCatching { NetworkInterface.getByName(ifaceName) }.getOrNull() ?: continue
+                if (runCatching { socket.joinGroup(groupAddr, netIf); true }.getOrDefault(false)) {
+                    joinedAny = true
+                }
+            }
+            return joinedAny
+        }
 
         fun isValidSsdpSender(address: InetAddress?, port: Int): Boolean {
             if (address == null) return false

@@ -38,6 +38,29 @@ class ServerSecurityTest {
     }
 
     @Test
+    fun `isAllowedDialOriginHeader allows YouTube origins and blocks arbitrary origins`() {
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader(null))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader(""))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("package:com.google.android.youtube"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("PACKAGE:COM.GOOGLE.ANDROID.YOUTUBE"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("package:com.google.android.apps.youtube.music"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("package:com.google.android.apps.youtube.kids"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("package:com.google.android.youtube.tv"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("package:com.google.ios.youtube"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("https://www.youtube.com"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("https://m.youtube.com"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("https://music.youtube.com"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("https://tv.youtube.com"))
+        assertTrue(ServerSecurity.isAllowedDialOriginHeader("https://youtube.com"))
+
+        assertFalse(ServerSecurity.isAllowedDialOriginHeader("https://evil.example"))
+        assertFalse(ServerSecurity.isAllowedDialOriginHeader("http://www.youtube.com"))
+        assertFalse(ServerSecurity.isAllowedDialOriginHeader("https://www.youtube.com.evil.example"))
+        assertFalse(ServerSecurity.isAllowedDialOriginHeader("package:com.evil.app"))
+        assertFalse(ServerSecurity.isAllowedDialOriginHeader("null"))
+    }
+
+    @Test
     fun `isPrivateOrLoopbackIp validates RFC1918 and loopback literals only`() {
         assertTrue(ServerSecurity.isPrivateOrLoopbackIp("192.168.1.25"))
         assertTrue(ServerSecurity.isPrivateOrLoopbackIp("10.0.0.12"))
