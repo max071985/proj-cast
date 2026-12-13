@@ -962,6 +962,10 @@ class ParityDiagServer(
                 "seek_by" -> req.value?.let { playbackManager.seekBy(it) }
                 "volume" -> req.value?.let { playbackManager.setVolumePercent(it.toInt()) }
                 "quality" -> req.value?.let { playbackManager.setMaxHeight(it.toInt()) }
+                "auto_off" -> req.value?.let { playbackManager.setAutoOffEnabled(it != 0L) }
+                "auto_off_grace" -> req.value?.let { playbackManager.setAutoOffGraceSeconds(it.toInt()) }
+                "cancel_auto_off" -> playbackManager.cancelAutoOff()
+                "power_off" -> playbackManager.powerOffNow()
             }
         }
     }

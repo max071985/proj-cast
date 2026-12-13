@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="power_accessibility_label">ProjCast Power Control</string>
+    <string name="power_accessibility_description">Allows ProjCast to open the Android power menu and select Power off when auto power-off or manual power-off is triggered. Inactive at all other times.</string>
+</resources>

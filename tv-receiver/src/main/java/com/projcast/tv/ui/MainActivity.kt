@@ -28,6 +28,7 @@ import com.projcast.tv.diag.UpdateCheckResult
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
+import com.projcast.tv.power.ProjCastPowerService
 import com.projcast.tv.service.DiscoveryForegroundService
 import com.projcast.tv.service.ProjCastRuntime
 import com.projcast.tv.youtube.LoungeStatus
@@ -50,6 +51,9 @@ class MainActivity : AppCompatActivity() {
     private var lastOnboardingQrPayload: String? = null
     private var lastFocusQrPayload: String? = null
     private var isQrFocusOpen = false
+    private var isAutoOffOverlayVisible = false
+    private var lastShownAutoOffError: String? = null
+    private var lastAutoOffSummaryKey: String? = null
     private var lastPairedState: Boolean? = null
     private var osdHideJob: Job? = null
     private var lastRenderedStatus: String = PlaybackState.STATUS_IDLE
@@ -78,6 +82,10 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (playbackManager.state.value.autoOffRemainingSeconds > 0) {
+                    playbackManager.cancelAutoOff()
+                    return
+                }
                 if (isQrFocusOpen) {
                     closeQrFocus()
                     return
@@ -109,6 +117,32 @@ class MainActivity : AppCompatActivity() {
         binding.btnDialToggle.setOnClickListener(dialToggleClickListener)
         binding.btnOnboardingDialToggle.setOnClickListener(dialToggleClickListener)
         updateDialButton()
+
+        binding.btnAutoOffToggle.setOnClickListener {
+            if (!ProjCastPowerService.isReady()) {
+                playbackManager.setAutoOffEnabled(true)
+                if (!ProjCastPowerService.openAccessibilitySettings(this)) {
+                    Toast.makeText(this, "Open Android Accessibility settings and enable ProjCast Power Control", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this, "Enable 'ProjCast Power Control' in Accessibility settings", Toast.LENGTH_LONG).show()
+                }
+            } else {
+                val next = !prefs.autoOffEnabled
+                playbackManager.setAutoOffEnabled(next)
+                Toast.makeText(
+                    this,
+                    if (next) "Auto power-off enabled (${prefs.autoOffGraceSeconds}s)" else "Auto power-off disabled",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        binding.btnCancelAutoOff.setOnClickListener {
+            playbackManager.cancelAutoOff()
+        }
+        binding.btnPowerOffNow.setOnClickListener {
+            playbackManager.powerOffNow()
+        }
+        updateAutoOffButton(playbackManager.state.value)
 
         binding.btnAllowUpdates.setOnClickListener {
             runtime.diagServer.armOtaWindow()
@@ -259,12 +293,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        val status = playbackManager.state.value.status
+        val currentState = playbackManager.state.value
+        if (currentState.autoOffRemainingSeconds > 0 && keyCode == KeyEvent.KEYCODE_BACK) {
+            playbackManager.cancelAutoOff()
+            return true
+        }
+        val status = currentState.status
         if (status == PlaybackState.STATUS_IDLE && isQrFocusOpen && keyCode == KeyEvent.KEYCODE_BACK) {
             closeQrFocus()
             return true
         }
-        if (status != PlaybackState.STATUS_IDLE) {
+        if (currentState.autoOffRemainingSeconds == 0 && status != PlaybackState.STATUS_IDLE) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER,
@@ -300,6 +339,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderPlaybackState(state: PlaybackState) {
+        updateAutoOffButton(state)
+
+        val autoOffSummaryKey = "${state.autoOffEnabled}|${state.autoOffGraceSeconds}|${state.autoOffReady}"
+        if (autoOffSummaryKey != lastAutoOffSummaryKey) {
+            lastAutoOffSummaryKey = autoOffSummaryKey
+            diagRefreshSignal.tryEmit(Unit)
+        }
+
+        val autoOffErr = state.autoOffError
+        if (!autoOffErr.isNullOrBlank()) {
+            if (autoOffErr != lastShownAutoOffError) {
+                lastShownAutoOffError = autoOffErr
+                Toast.makeText(this, autoOffErr, Toast.LENGTH_LONG).show()
+            }
+        } else {
+            lastShownAutoOffError = null
+        }
+
+        val showAutoOffOverlay = state.autoOffRemainingSeconds > 0
+        binding.layoutAutoOffOverlay.visibility = if (showAutoOffOverlay) View.VISIBLE else View.GONE
+        if (showAutoOffOverlay) {
+            binding.tvAutoOffReason.text = state.autoOffReason ?: "Stream ended"
+            binding.tvAutoOffCountdown.text = "${state.autoOffRemainingSeconds}s"
+            binding.pbAutoOffProgress.max = state.autoOffTotalSeconds.coerceAtLeast(1)
+            binding.pbAutoOffProgress.progress = state.autoOffRemainingSeconds
+            if (!isAutoOffOverlayVisible) {
+                isAutoOffOverlayVisible = true
+                binding.btnCancelAutoOff.requestFocus()
+            }
+        } else if (isAutoOffOverlayVisible) {
+            isAutoOffOverlayVisible = false
+        }
+
         val isIdle = state.status == PlaybackState.STATUS_IDLE
         val isVisible = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         runtime.diagServer.setStandbyPairingVisible(isVisible && isIdle)
@@ -309,12 +381,16 @@ class MainActivity : AppCompatActivity() {
         if (isIdle) {
             lastRenderedStatus = state.status
             osdHideJob?.cancel()
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            if (!isQrFocusOpen) {
-                if (prefs.pairedClientCount.value > 0) {
-                    binding.btnRefresh.requestFocus()
-                } else {
-                    binding.btnOnboardingFocusQr.requestFocus()
+            if (showAutoOffOverlay) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (!isQrFocusOpen) {
+                    if (prefs.pairedClientCount.value > 0) {
+                        binding.btnRefresh.requestFocus()
+                    } else {
+                        binding.btnOnboardingFocusQr.requestFocus()
+                    }
                 }
             }
             return
@@ -363,6 +439,14 @@ class MainActivity : AppCompatActivity() {
         val label = if (prefs.dialEnabled) "DIAL: ON" else "DIAL: OFF"
         binding.btnDialToggle.text = label
         binding.btnOnboardingDialToggle.text = label
+    }
+
+    private fun updateAutoOffButton(state: PlaybackState) {
+        binding.btnAutoOffToggle.text = when {
+            !state.autoOffReady -> "Auto-Off: Setup"
+            state.autoOffEnabled -> "Auto-Off: ${state.autoOffGraceSeconds}s"
+            else -> "Auto-Off: OFF"
+        }
     }
 
     private fun updateStandbyMode(isPaired: Boolean) {
@@ -543,6 +627,9 @@ class MainActivity : AppCompatActivity() {
             )
             appendLine("TLS    : ${tls.shortFingerprint}")
             appendLine("Paired : ${prefs.pairedClientCount.value} device(s)")
+            val powerStatus = if (ProjCastPowerService.isReady()) "READY" else "SETUP NEEDED (Accessibility)"
+            val autoOffSummary = if (prefs.autoOffEnabled) "ON (${prefs.autoOffGraceSeconds}s)" else "OFF"
+            appendLine("Power  : $powerStatus · Auto-Off: $autoOffSummary")
             appendLine("OTA OK : ${diag.canInstallUpdates} (armed=${if (otaRemaining > 0) "${otaRemaining}s" else "no"})")
             if (otaRemaining > 0 && otaCode != null) {
                 appendLine("OTA Code: $otaCode")

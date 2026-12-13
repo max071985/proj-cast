@@ -16,7 +16,11 @@ class ProjCastRuntime private constructor(context: Context) {
     private val appContext = context.applicationContext
 
     val prefs = AppPrefs(appContext)
-    val playbackManager = PlaybackManager(appContext, prefs)
+    val playbackManager = PlaybackManager(
+        context = appContext,
+        prefs = prefs,
+        onWakePlayerUi = ::wakePlayerUi
+    )
     val tlsKeyStore = LocalTlsKeyStore(appContext) { prefs.getOrCreateTlsKeystorePassword() }
 
     val networkMonitor: NetworkMonitor = NetworkMonitor(appContext) { newIp ->

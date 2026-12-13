@@ -241,6 +241,28 @@
     document.getElementById('btnQ1080').className = s.maxHeight === 1080 ? '' : 'ghost';
     document.getElementById('btnQ720').className = s.maxHeight === 720 ? '' : 'ghost';
     document.getElementById('btnGoLive').classList.toggle('hidden', !s.isLive);
+
+    const remaining = s.autoOffRemainingSeconds || 0;
+    const banner = document.getElementById('autoOffBanner');
+    banner.classList.toggle('hidden', remaining <= 0);
+    if (remaining > 0) {
+      document.getElementById('autoOffBannerText').textContent = 'Turning projector off in ' + remaining + 's';
+      document.getElementById('autoOffBannerReason').textContent = s.autoOffReason || 'Stream ended';
+    }
+
+    const autoOffBtn = document.getElementById('btnAutoOffToggle');
+    autoOffBtn.textContent = s.autoOffEnabled ? 'Auto Power Off: ON' : 'Auto Power Off: OFF';
+    autoOffBtn.className = s.autoOffEnabled ? 'green' : 'ghost';
+
+    const grace = s.autoOffGraceSeconds || 60;
+    for (const sec of [30, 60, 120, 300]) {
+      document.getElementById('btnGrace' + sec).className = grace === sec ? '' : 'ghost';
+    }
+    document.getElementById('autoOffGraceRow').classList.toggle('hidden', !s.autoOffEnabled);
+    document.getElementById('autoOffSetupMsg').textContent = s.autoOffReady
+      ? 'Ready (turn off automatically when stream stops)'
+      : "Setup needed: enable 'ProjCast Power Control' in TV Accessibility settings";
+    document.getElementById('autoOffErr').textContent = s.autoOffError || '';
   }
 
   async function castUrl(url) {
@@ -450,6 +472,34 @@
     });
     document.getElementById('btnQ1080').addEventListener('click', () => sendCtrl('quality', 1080));
     document.getElementById('btnQ720').addEventListener('click', () => sendCtrl('quality', 720));
+
+    document.getElementById('btnAutoOffToggle').addEventListener('click', () => {
+      sendCtrl('auto_off', lastState.autoOffEnabled ? 0 : 1);
+    });
+    for (const sec of [30, 60, 120, 300]) {
+      document.getElementById('btnGrace' + sec).addEventListener('click', () => sendCtrl('auto_off_grace', sec));
+    }
+    document.getElementById('btnCancelAutoOff').addEventListener('click', () => sendCtrl('cancel_auto_off'));
+
+    const modal = document.getElementById('powerOffModal');
+    document.getElementById('btnPowerOffProjector').addEventListener('click', () => {
+      if (!lastState.autoOffReady) {
+        document.getElementById('autoOffErr').textContent =
+          "Enable 'ProjCast Power Control' in TV Accessibility settings first";
+        return;
+      }
+      modal.classList.remove('hidden');
+    });
+    document.getElementById('btnPowerOffCancel').addEventListener('click', () => {
+      modal.classList.add('hidden');
+    });
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) modal.classList.add('hidden');
+    });
+    document.getElementById('btnPowerOffConfirm').addEventListener('click', () => {
+      modal.classList.add('hidden');
+      sendCtrl('power_off');
+    });
 
     document.getElementById('btnPushUpdate').addEventListener('click', pushUpdate);
     document.getElementById('btnSaveConfig').addEventListener('click', saveConfig);

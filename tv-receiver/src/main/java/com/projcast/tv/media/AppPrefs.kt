@@ -53,6 +53,20 @@ class AppPrefs(context: Context) {
             prefs.edit().putBoolean(KEY_DIAL_ENABLED, value).apply()
         }
 
+    var autoOffEnabled: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_OFF_ENABLED, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_AUTO_OFF_ENABLED, value).apply()
+        }
+
+    var autoOffGraceSeconds: Int
+        get() = normalizeAutoOffGraceSeconds(
+            prefs.getInt(KEY_AUTO_OFF_GRACE_SECONDS, DEFAULT_AUTO_OFF_GRACE_SECONDS)
+        )
+        set(value) {
+            prefs.edit().putInt(KEY_AUTO_OFF_GRACE_SECONDS, normalizeAutoOffGraceSeconds(value)).apply()
+        }
+
     @Synchronized
     fun getOrCreateTlsKeystorePassword(): CharArray {
         val existing = SecretStore.getSecret(prefs, KEY_TLS_PASSWORD)
@@ -248,12 +262,22 @@ class AppPrefs(context: Context) {
         const val MAX_SESSION_TOKENS = 16
         const val SESSION_TTL_MS = 30L * 86_400_000L
         const val MAX_FAVORITES = 50
+        const val DEFAULT_AUTO_OFF_GRACE_SECONDS = 60
+        val ALLOWED_AUTO_OFF_GRACE_SECONDS = listOf(30, 60, 120, 300)
+
+        fun normalizeAutoOffGraceSeconds(seconds: Int): Int {
+            if (seconds in ALLOWED_AUTO_OFF_GRACE_SECONDS) return seconds
+            return ALLOWED_AUTO_OFF_GRACE_SECONDS.minByOrNull { kotlin.math.abs(it - seconds) }
+                ?: DEFAULT_AUTO_OFF_GRACE_SECONDS
+        }
 
         private const val KEY_DEVICE_UUID = "device_uuid"
         private const val KEY_LEGACY_AUTH_TOKEN = "auth_token"
         private const val KEY_SESSION_TOKENS = "session_tokens_enc"
         private const val KEY_TLS_PASSWORD = "tls_keystore_password_enc"
         private const val KEY_DIAL_ENABLED = "dial_enabled"
+        private const val KEY_AUTO_OFF_ENABLED = "auto_off_enabled"
+        private const val KEY_AUTO_OFF_GRACE_SECONDS = "auto_off_grace_seconds"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LOUNGE_SCREEN_ID = "lounge_screen_id"
         private const val KEY_MAX_HEIGHT = "max_height"

@@ -4,6 +4,7 @@ import com.projcast.tv.discovery.DialXmlBuilder
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
+import com.projcast.tv.player.StreamStopReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -450,7 +451,10 @@ class LoungeSessionClient(
                 val count = LoungeProtocolParser.countRemoteClients(event.payload)
                 _status.update { it.copy(connectedClients = count) }
                 if (prevCount > 0 && count == 0) {
-                    stopYouTubeCastPlayback(rotateScreenId = true)
+                    stopYouTubeCastPlayback(
+                        rotateScreenId = true,
+                        reason = StreamStopReason.REMOTE_DISCONNECTED
+                    )
                 }
             }
             "remoteConnected" -> {
@@ -460,7 +464,10 @@ class LoungeSessionClient(
             "remoteDisconnected" -> {
                 val prevClients = _status.value.connectedClients
                 _status.update { it.copy(connectedClients = (it.connectedClients - 1).coerceAtLeast(0)) }
-                stopYouTubeCastPlayback(rotateScreenId = prevClients > 0)
+                stopYouTubeCastPlayback(
+                    rotateScreenId = prevClients > 0,
+                    reason = StreamStopReason.REMOTE_DISCONNECTED
+                )
             }
             "clearPlaylist" -> stopYouTubeCastPlayback()
             "setPlaylist" -> if (obj != null) {
@@ -544,14 +551,17 @@ class LoungeSessionClient(
         }
     }
 
-    private suspend fun stopYouTubeCastPlayback(rotateScreenId: Boolean = false) {
+    private suspend fun stopYouTubeCastPlayback(
+        rotateScreenId: Boolean = false,
+        reason: StreamStopReason = StreamStopReason.USER_MANUAL
+    ) {
         queueVideoIds.clear()
         queueIndex = 0
         activeListId = null
         val cur = playbackManager.state.value
         if (cur.sourceType.startsWith("YOUTUBE", ignoreCase = true) && cur.status != PlaybackState.STATUS_IDLE) {
             withContext(Dispatchers.Main) {
-                playbackManager.stop()
+                playbackManager.stop(reason)
             }
         }
         pushNowPlayingAndState(playbackManager.state.value)

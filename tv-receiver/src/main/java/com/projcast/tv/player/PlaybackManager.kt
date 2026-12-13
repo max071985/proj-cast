@@ -27,6 +27,9 @@ import com.projcast.tv.media.PlaybackSource
 import com.projcast.tv.media.ResolvedMedia
 import com.projcast.tv.media.TwitchStreamResolver
 import com.projcast.tv.media.YouTubeStreamResolver
+import com.projcast.tv.power.PowerShutdownBridge
+import com.projcast.tv.power.ProjCastPowerService
+import com.projcast.tv.power.ShutdownResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +37,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,7 +62,14 @@ data class PlaybackState(
     val durationMs: Long = 0L,
     val volumePercent: Int = 100,
     val maxHeight: Int = 1080,
-    val error: String? = null
+    val error: String? = null,
+    val autoOffEnabled: Boolean = false,
+    val autoOffGraceSeconds: Int = AppPrefs.DEFAULT_AUTO_OFF_GRACE_SECONDS,
+    val autoOffReady: Boolean = false,
+    val autoOffRemainingSeconds: Int = 0,
+    val autoOffTotalSeconds: Int = 0,
+    val autoOffReason: String? = null,
+    val autoOffError: String? = null
 ) {
     companion object {
         const val STATUS_IDLE = "IDLE"
@@ -73,10 +84,19 @@ data class PlaybackState(
 @OptIn(UnstableApi::class)
 class PlaybackManager(
     context: Context,
-    val prefs: AppPrefs
+    val prefs: AppPrefs,
+    private val onWakePlayerUi: () -> Unit = {},
+    private val powerController: PowerShutdownBridge = ProjCastPowerService.Bridge
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val autoOffController = PlaybackAutoOffController(
+        scope = scope,
+        isEnabled = { prefs.autoOffEnabled },
+        graceSecondsProvider = { prefs.autoOffGraceSeconds },
+        isPowerControlReady = { powerController.isReadyNow() },
+        onTriggerShutdown = { triggerPowerOffInternal() }
+    )
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -97,7 +117,10 @@ class PlaybackManager(
     private val _state = MutableStateFlow(
         PlaybackState(
             volumePercent = readSystemVolumePercent(),
-            maxHeight = prefs.maxHeight
+            maxHeight = prefs.maxHeight,
+            autoOffEnabled = prefs.autoOffEnabled,
+            autoOffGraceSeconds = prefs.autoOffGraceSeconds,
+            autoOffReady = powerController.isReadyNow()
         )
     )
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
@@ -108,9 +131,32 @@ class PlaybackManager(
     private var wakeLock: PowerManager.WakeLock? = null
     private var tickerJob: Job? = null
     private var loadJob: Job? = null
+    private var sourceActive = false
+    private var consecutiveBufferingStallSeconds = 0
+    private var lastObservedPositionMs = -1L
 
     private var lastRawInput: String? = null
     private var retryCount = 0
+
+    init {
+        scope.launch {
+            var prevRemaining = 0
+            autoOffController.state.collect { countdown ->
+                if (prevRemaining == 0 && countdown.remainingSeconds > 0) {
+                    onWakePlayerUi()
+                }
+                prevRemaining = countdown.remainingSeconds
+                syncAutoOffIntoState(countdown)
+                syncWakeLockForSession()
+            }
+        }
+        scope.launch {
+            powerController.isReady.collect { ready ->
+                autoOffController.onPowerControlReadyChanged(ready)
+                syncAutoOffIntoState(autoOffController.state.value, readyOverride = ready)
+            }
+        }
+    }
 
     fun attachPlayerView(view: PlayerView?) {
         attachedView = view
@@ -118,6 +164,7 @@ class PlaybackManager(
     }
 
     fun playUrl(rawInput: String, startPositionMs: Long = 0L) {
+        autoOffController.resetSession()
         val safeLabel = sanitizeDisplayInput(rawInput)
         val parsed = MediaUrlParser.parse(rawInput)
         if (parsed == null) {
@@ -134,6 +181,8 @@ class PlaybackManager(
 
         lastRawInput = rawInput
         retryCount = 0
+        consecutiveBufferingStallSeconds = 0
+        lastObservedPositionMs = -1L
         loadTarget(parsed, safeLabel, resumePositionMs = startPositionMs.coerceAtLeast(0L))
     }
 
@@ -150,8 +199,15 @@ class PlaybackManager(
         }
     }
 
-    private fun loadTarget(parsed: ParsedMediaTarget, rawLabel: String, resumePositionMs: Long) {
+    private fun loadTarget(
+        parsed: ParsedMediaTarget,
+        rawLabel: String,
+        resumePositionMs: Long,
+        isRetry: Boolean = false
+    ) {
         loadJob?.cancel()
+        sourceActive = false
+        runCatching { player?.stop() }
         loadJob = scope.launch {
             val videoId = (parsed as? ParsedMediaTarget.YouTubeVideo)?.videoId
             _state.update {
@@ -167,10 +223,17 @@ class PlaybackManager(
 
             try {
                 val resolved = resolveTarget(parsed)
+                ensureActive()
                 startExoPlayer(resolved, resumePositionMs)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
+                if (isRetry && autoOffController.hadActivePlayback) {
+                    stop(StreamStopReason.STREAM_OFFLINE)
+                    return@launch
+                }
+                autoOffController.onStreamStopped(StreamStopReason.INITIAL_LOAD_ERROR)
+                syncWakeLockForSession()
                 _state.update {
                     it.copy(
                         status = PlaybackState.STATUS_ERROR,
@@ -213,8 +276,10 @@ class PlaybackManager(
         if (resumePositionMs > 0L && !resolved.isLive) {
             exo.seekTo(resumePositionMs)
         }
-        exo.prepare()
-        exo.playWhenReady = true
+
+        consecutiveBufferingStallSeconds = 0
+        lastObservedPositionMs = -1L
+        sourceActive = true
 
         _state.update {
             it.copy(
@@ -230,6 +295,8 @@ class PlaybackManager(
                 error = null
             )
         }
+        exo.prepare()
+        exo.playWhenReady = true
         startTicker()
     }
 
@@ -272,24 +339,34 @@ class PlaybackManager(
 
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
+                if (player !== exo || !sourceActive) return
                 syncStateFromPlayer(exo)
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (player !== exo || !sourceActive) return
                 syncStateFromPlayer(exo)
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (player !== exo || !sourceActive) return
                 val raw = lastRawInput
                 if (retryCount < 1 && raw != null) {
                     val parsed = MediaUrlParser.parse(raw)
                     if (parsed != null) {
                         retryCount++
                         val resumePos = exo.currentPosition.coerceAtLeast(0L)
-                        loadTarget(parsed, raw, resumePos)
+                        loadTarget(parsed, raw, resumePos, isRetry = true)
                         return
                     }
                 }
+                if (autoOffController.hadActivePlayback) {
+                    stop(StreamStopReason.STREAM_OFFLINE)
+                    return
+                }
+                sourceActive = false
+                autoOffController.onStreamStopped(StreamStopReason.INITIAL_LOAD_ERROR)
+                syncWakeLockForSession()
                 _state.update {
                     it.copy(
                         status = PlaybackState.STATUS_ERROR,
@@ -340,11 +417,16 @@ class PlaybackManager(
     }
 
     private fun syncStateFromPlayer(exo: ExoPlayer) {
+        if (player !== exo || !sourceActive) return
+
         val mappedStatus = when (exo.playbackState) {
             Player.STATE_BUFFERING -> PlaybackState.STATUS_BUFFERING
             Player.STATE_READY -> if (exo.playWhenReady) {
+                autoOffController.markActivePlayback()
+                consecutiveBufferingStallSeconds = 0
                 PlaybackState.STATUS_PLAYING
             } else {
+                consecutiveBufferingStallSeconds = 0
                 PlaybackState.STATUS_PAUSED
             }
             Player.STATE_ENDED -> PlaybackState.STATUS_IDLE
@@ -352,7 +434,7 @@ class PlaybackManager(
         }
 
         if (exo.playbackState == Player.STATE_ENDED) {
-            stop()
+            stop(StreamStopReason.NATURAL_END)
             return
         }
 
@@ -438,7 +520,10 @@ class PlaybackManager(
         _state.update { it.copy(maxHeight = maxH) }
     }
 
-    fun stop() {
+    fun stop(reason: StreamStopReason = StreamStopReason.USER_MANUAL) {
+        sourceActive = false
+        consecutiveBufferingStallSeconds = 0
+        lastObservedPositionMs = -1L
         loadJob?.cancel()
         loadJob = null
         tickerJob?.cancel()
@@ -450,19 +535,104 @@ class PlaybackManager(
         }
         player = null
         trackSelector = null
-        releaseWakeLock()
+        autoOffController.onStreamStopped(reason)
+        val countdown = autoOffController.state.value
+        syncWakeLockForSession()
         _state.update {
             PlaybackState(
                 status = PlaybackState.STATUS_IDLE,
                 currentVideoId = null,
                 volumePercent = readSystemVolumePercent(),
-                maxHeight = prefs.maxHeight
+                maxHeight = prefs.maxHeight,
+                autoOffEnabled = prefs.autoOffEnabled,
+                autoOffGraceSeconds = prefs.autoOffGraceSeconds,
+                autoOffReady = powerController.isReadyNow(),
+                autoOffRemainingSeconds = countdown.remainingSeconds,
+                autoOffTotalSeconds = countdown.totalSeconds,
+                autoOffReason = countdown.reason,
+                autoOffError = countdown.error
             )
         }
     }
 
+    fun setAutoOffEnabled(enabled: Boolean) {
+        prefs.autoOffEnabled = enabled
+        autoOffController.onEnabledChanged(enabled)
+        syncAutoOffIntoState(autoOffController.state.value)
+        syncWakeLockForSession()
+    }
+
+    fun setAutoOffGraceSeconds(seconds: Int) {
+        prefs.autoOffGraceSeconds = seconds
+        syncAutoOffIntoState(autoOffController.state.value)
+    }
+
+    fun cancelAutoOff() {
+        autoOffController.cancel()
+        syncAutoOffIntoState(autoOffController.state.value)
+        syncWakeLockForSession()
+    }
+
+    fun powerOffNow() {
+        if (sourceActive || _state.value.status != PlaybackState.STATUS_IDLE) {
+            stop(StreamStopReason.USER_MANUAL)
+        }
+        triggerPowerOffInternal()
+    }
+
+    private fun triggerPowerOffInternal() {
+        if (!powerController.isReadyNow()) {
+            autoOffController.reportShutdownFailure(PlaybackAutoOffController.SETUP_REQUIRED_MESSAGE)
+            syncAutoOffIntoState(autoOffController.state.value)
+            syncWakeLockForSession()
+            return
+        }
+        autoOffController.markPoweringOff()
+        syncAutoOffIntoState(autoOffController.state.value)
+        powerController.requestShutdown { result ->
+            scope.launch {
+                when (result) {
+                    is ShutdownResult.Triggered -> Unit
+                    is ShutdownResult.Failed -> {
+                        autoOffController.reportShutdownFailure(result.message)
+                        syncAutoOffIntoState(autoOffController.state.value)
+                        syncWakeLockForSession()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun syncAutoOffIntoState(
+        countdown: AutoOffCountdownState,
+        readyOverride: Boolean? = null
+    ) {
+        val ready = readyOverride ?: powerController.isReadyNow()
+        _state.update {
+            it.copy(
+                autoOffEnabled = prefs.autoOffEnabled,
+                autoOffGraceSeconds = prefs.autoOffGraceSeconds,
+                autoOffReady = ready,
+                autoOffRemainingSeconds = countdown.remainingSeconds,
+                autoOffTotalSeconds = countdown.totalSeconds,
+                autoOffReason = countdown.reason,
+                autoOffError = countdown.error
+            )
+        }
+    }
+
+    private fun syncWakeLockForSession() {
+        val keepWakeLock = sourceActive || autoOffController.state.value.remainingSeconds > 0
+        if (keepWakeLock) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
+    }
+
     fun shutdown() {
-        stop()
+        autoOffController.resetSession()
+        stop(StreamStopReason.USER_MANUAL)
         scope.cancel()
     }
 
@@ -472,10 +642,40 @@ class PlaybackManager(
             while (isActive) {
                 delay(1000L)
                 val exo = player ?: break
+                if (!sourceActive) break
+                val pos = exo.currentPosition.coerceAtLeast(0L)
+                if (exo.playbackState == Player.STATE_BUFFERING &&
+                    exo.playWhenReady &&
+                    autoOffController.hadActivePlayback
+                ) {
+                    if (lastObservedPositionMs == pos) {
+                        consecutiveBufferingStallSeconds++
+                    } else {
+                        lastObservedPositionMs = pos
+                        consecutiveBufferingStallSeconds = 0
+                    }
+                    if (consecutiveBufferingStallSeconds >= BUFFERING_STALL_TIMEOUT_SECONDS) {
+                        consecutiveBufferingStallSeconds = 0
+                        val raw = lastRawInput
+                        val parsed = raw?.let { MediaUrlParser.parse(it) }
+                        if (retryCount < 1 && raw != null && parsed != null) {
+                            retryCount++
+                            val resumePos = if (_state.value.isLive) 0L else pos
+                            loadTarget(parsed, raw, resumePos, isRetry = true)
+                            break
+                        } else {
+                            stop(StreamStopReason.STREAM_STALLED)
+                            break
+                        }
+                    }
+                } else {
+                    lastObservedPositionMs = pos
+                    consecutiveBufferingStallSeconds = 0
+                }
                 if (exo.playbackState == Player.STATE_READY || exo.playbackState == Player.STATE_BUFFERING) {
                     _state.update {
                         it.copy(
-                            positionMs = exo.currentPosition.coerceAtLeast(0L),
+                            positionMs = pos,
                             durationMs = exo.duration.takeIf { d -> d != C.TIME_UNSET && d > 0 } ?: 0L,
                             volumePercent = readSystemVolumePercent()
                         )
@@ -506,5 +706,9 @@ class PlaybackManager(
             }
         }
         wakeLock = null
+    }
+
+    companion object {
+        private const val BUFFERING_STALL_TIMEOUT_SECONDS = 90
     }
 }

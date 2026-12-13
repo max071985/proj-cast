@@ -77,7 +77,32 @@
     .err { color: #f87171; font-size: 13px; margin-top: 6px; }
     .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
     .tabs button { flex: 1; }
-    .hidden { display: none; }
+    .hidden { display: none !important; }
+    .banner-warn {
+      background: #450a0a;
+      border: 1px solid #dc2626;
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(6, 9, 15, 0.84);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 50;
+    }
+    .modal-card {
+      max-width: 400px;
+      width: 100%;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+    }
     pre {
       background: #090d14;
       padding: 10px;
@@ -111,6 +136,14 @@
   </div>
 
   <div id="tabCast">
+    <div id="autoOffBanner" class="banner-warn hidden">
+      <div id="autoOffBannerText" style="font-weight:700; font-size:16px; color:#fecaca;">Turning projector off in 60s</div>
+      <div id="autoOffBannerReason" class="muted" style="margin-top:4px; color:#fca5a5;">Stream ended</div>
+      <div class="row" style="margin-top:10px;">
+        <button id="btnCancelAutoOff" class="green" style="width:100%;">Cancel Power Off</button>
+      </div>
+    </div>
+
     <div class="card">
       <h2>Cast Twitch / YouTube / Stream URL</h2>
       <div class="row">
@@ -160,6 +193,23 @@
         <button id="btnQ720" class="ghost">720p</button>
       </div>
     </div>
+
+    <div class="card">
+      <h2>Projector Power</h2>
+      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+        <button id="btnAutoOffToggle" class="ghost">Auto Power Off: OFF</button>
+        <button id="btnPowerOffProjector" class="red">Power Off Projector</button>
+      </div>
+      <div id="autoOffSetupMsg" class="muted" style="margin-bottom:8px;"></div>
+      <div class="row" id="autoOffGraceRow">
+        <span class="muted">Grace period:</span>
+        <button id="btnGrace30" class="ghost">30s</button>
+        <button id="btnGrace60" class="ghost">1m</button>
+        <button id="btnGrace120" class="ghost">2m</button>
+        <button id="btnGrace300" class="ghost">5m</button>
+      </div>
+      <div id="autoOffErr" class="err"></div>
+    </div>
   </div>
 
   <div id="tabSys" class="hidden">
@@ -196,6 +246,17 @@
         <button id="btnCopyDiag" class="ghost">Copy JSON</button>
       </div>
       <pre id="diagJson">Tap "Refresh /diag" to load...</pre>
+    </div>
+  </div>
+</div>
+
+<div id="powerOffModal" class="modal-backdrop hidden">
+  <div class="modal-card">
+    <h2 style="margin:0 0 8px 0; font-size:18px; color:#fca5a5;">Turn Off Projector?</h2>
+    <div class="muted" style="margin-bottom:16px;">This will shut down the projector completely. You will need the projector remote or physical power button to turn it back on.</div>
+    <div class="row" style="justify-content:flex-end;">
+      <button id="btnPowerOffCancel" class="ghost">Cancel</button>
+      <button id="btnPowerOffConfirm" class="red">Yes, Power Off</button>
     </div>
   </div>
 </div>

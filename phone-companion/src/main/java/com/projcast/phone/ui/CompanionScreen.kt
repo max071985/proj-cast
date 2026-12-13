@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.LiveTv
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay10
@@ -60,6 +61,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -69,6 +71,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -145,6 +148,7 @@ fun CompanionScreen(client: ProjectorClient) {
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showAddFavoriteDialog by remember { mutableStateOf(false) }
     var showQrScanner by remember { mutableStateOf(false) }
+    var showPowerOffConfirmDialog by remember { mutableStateOf(false) }
     var streamInput by remember { mutableStateOf("") }
     var updateBusyLabel by remember { mutableStateOf<String?>(null) }
 
@@ -281,6 +285,15 @@ fun CompanionScreen(client: ProjectorClient) {
                         onCheckForUpdates = { triggerAppUpdateCheck() }
                     )
                 } else {
+                    if (state.autoOffRemainingSeconds > 0) {
+                        AutoOffCountdownBanner(
+                            remainingSeconds = state.autoOffRemainingSeconds,
+                            totalSeconds = state.autoOffTotalSeconds,
+                            reason = state.autoOffReason,
+                            onCancel = { client.sendControl("cancel_auto_off") }
+                        )
+                    }
+
                     NowPlayingCard(
                         state = state,
                         volumePercent = volumePercent,
@@ -288,6 +301,28 @@ fun CompanionScreen(client: ProjectorClient) {
                         onControl = { action, value -> client.sendControl(action, value) },
                         onVolumeDrag = { client.onVolumeDrag(it) },
                         onVolumeCommit = { client.onVolumeCommit(it) }
+                    )
+
+                    ProjectorPowerCard(
+                        state = state,
+                        connected = connStatus == ConnectionStatus.CONNECTED,
+                        onToggleAutoOff = { enabled ->
+                            client.sendControl("auto_off", if (enabled) 1L else 0L)
+                        },
+                        onSelectGraceSeconds = { sec ->
+                            client.sendControl("auto_off_grace", sec.toLong())
+                        },
+                        onRequestManualPowerOff = {
+                            if (!state.autoOffReady) {
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        "Enable 'ProjCast Power Control' in TV Accessibility settings first"
+                                    )
+                                }
+                            } else {
+                                showPowerOffConfirmDialog = true
+                            }
+                        }
                     )
 
                     CastStreamCard(
@@ -395,6 +430,37 @@ fun CompanionScreen(client: ProjectorClient) {
             onQrScanned = { payload ->
                 showQrScanner = false
                 client.pairWithQr(payload)
+            }
+        )
+    }
+
+    if (showPowerOffConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showPowerOffConfirmDialog = false },
+            title = { Text("Turn Off Projector?") },
+            text = {
+                Text(
+                    "This will shut down the projector completely. You will need the projector remote or physical power button to turn it back on."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPowerOffConfirmDialog = false
+                        client.sendControl("power_off")
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Power Off")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPowerOffConfirmDialog = false }) {
+                    Text("Cancel")
+                }
             }
         )
     }
@@ -1418,5 +1484,194 @@ private fun formatDuration(ms: Long): String {
         String.format(java.util.Locale.US, "%d:%02d:%02d", hrs, mins, secs)
     } else {
         String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+    }
+}
+
+@Composable
+private fun AutoOffCountdownBanner(
+    remainingSeconds: Int,
+    totalSeconds: Int,
+    reason: String?,
+    onCancel: () -> Unit
+) {
+    val progress = if (totalSeconds > 0) {
+        (remainingSeconds.toFloat() / totalSeconds.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.errorContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Turning projector off in ${remainingSeconds}s",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onErrorContainer
+            )
+            if (!reason.isNullOrBlank()) {
+                Text(
+                    text = reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                )
+            }
+            LinearProgressIndicator(
+                progress = { progress },
+                color = MaterialTheme.colorScheme.error,
+                trackColor = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.2f),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Button(
+                onClick = onCancel,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Cancel Power Off", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ProjectorPowerCard(
+    state: PlaybackState,
+    connected: Boolean,
+    onToggleAutoOff: (Boolean) -> Unit,
+    onSelectGraceSeconds: (Int) -> Unit,
+    onRequestManualPowerOff: () -> Unit
+) {
+    val graceOptions = remember {
+        listOf(
+            30 to "30s",
+            60 to "1m",
+            120 to "2m",
+            300 to "5m"
+        )
+    }
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PowerSettingsNew,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Column {
+                        Text(
+                            text = "Auto Power Off",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (state.autoOffReady) {
+                                "Turn off projector when stream stops"
+                            } else {
+                                "Enable 'ProjCast Power Control' in TV Accessibility settings"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (state.autoOffReady) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
+                }
+                Switch(
+                    checked = state.autoOffEnabled,
+                    onCheckedChange = onToggleAutoOff,
+                    enabled = connected
+                )
+            }
+
+            AnimatedVisibility(visible = state.autoOffEnabled) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Grace period before power off",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for ((sec, label) in graceOptions) {
+                            FilterChip(
+                                selected = state.autoOffGraceSeconds == sec,
+                                onClick = { onSelectGraceSeconds(sec) },
+                                enabled = connected,
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!state.autoOffError.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = state.autoOffError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = onRequestManualPowerOff,
+                enabled = connected,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PowerSettingsNew,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Power Off Projector",
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
 }
