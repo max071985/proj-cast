@@ -29,13 +29,11 @@ import com.projcast.tv.media.TwitchStreamResolver
 import com.projcast.tv.media.YouTubeStreamResolver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -79,23 +77,6 @@ class PlaybackManager(
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val autoOff = PlaybackAutoOff(
-        scope,
-        enabled = { prefs.autoOffEnabled && ProjectorPower.helperAvailable() },
-        requestOff = { ProjectorPower.requestOff(appContext) },
-        clearRequest = { ProjectorPower.clear() }
-    )
-    val autoOffRemainingSeconds: StateFlow<Int> = autoOff.remainingSeconds
-
-    fun cancelAutoOff() = autoOff.cancel()
-
-    init {
-        scope.launch {
-            prefs.autoOffEnabledFlow.collect { enabled ->
-                if (!enabled) cancelAutoOff()
-            }
-        }
-    }
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -127,7 +108,6 @@ class PlaybackManager(
     private var wakeLock: PowerManager.WakeLock? = null
     private var tickerJob: Job? = null
     private var loadJob: Job? = null
-    private var sourceActive = false
 
     private var lastRawInput: String? = null
     private var retryCount = 0
@@ -138,7 +118,6 @@ class PlaybackManager(
     }
 
     fun playUrl(rawInput: String, startPositionMs: Long = 0L) {
-        cancelAutoOff()
         val safeLabel = sanitizeDisplayInput(rawInput)
         val parsed = MediaUrlParser.parse(rawInput)
         if (parsed == null) {
@@ -153,7 +132,6 @@ class PlaybackManager(
             return
         }
 
-        autoOff.resetSession()
         lastRawInput = rawInput
         retryCount = 0
         loadTarget(parsed, safeLabel, resumePositionMs = startPositionMs.coerceAtLeast(0L))
@@ -174,8 +152,6 @@ class PlaybackManager(
 
     private fun loadTarget(parsed: ParsedMediaTarget, rawLabel: String, resumePositionMs: Long) {
         loadJob?.cancel()
-        sourceActive = false
-        player?.stop()
         loadJob = scope.launch {
             val videoId = (parsed as? ParsedMediaTarget.YouTubeVideo)?.videoId
             _state.update {
@@ -191,14 +167,10 @@ class PlaybackManager(
 
             try {
                 val resolved = resolveTarget(parsed)
-                ensureActive()
                 startExoPlayer(resolved, resumePositionMs)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
-                sourceActive = false
-                releaseWakeLock()
-                autoOff.finishSession(cleanEnd = false)
                 _state.update {
                     it.copy(
                         status = PlaybackState.STATUS_ERROR,
@@ -241,6 +213,8 @@ class PlaybackManager(
         if (resumePositionMs > 0L && !resolved.isLive) {
             exo.seekTo(resumePositionMs)
         }
+        exo.prepare()
+        exo.playWhenReady = true
 
         _state.update {
             it.copy(
@@ -256,9 +230,6 @@ class PlaybackManager(
                 error = null
             )
         }
-        sourceActive = true
-        exo.prepare()
-        exo.playWhenReady = true
         startTicker()
     }
 
@@ -309,7 +280,6 @@ class PlaybackManager(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                if (player !== exo || !sourceActive) return
                 val raw = lastRawInput
                 if (retryCount < 1 && raw != null) {
                     val parsed = MediaUrlParser.parse(raw)
@@ -320,9 +290,6 @@ class PlaybackManager(
                         return
                     }
                 }
-                sourceActive = false
-                releaseWakeLock()
-                autoOff.finishSession(cleanEnd = false)
                 _state.update {
                     it.copy(
                         status = PlaybackState.STATUS_ERROR,
@@ -373,8 +340,6 @@ class PlaybackManager(
     }
 
     private fun syncStateFromPlayer(exo: ExoPlayer) {
-        if (player !== exo || !sourceActive) return
-        if (exo.isPlaying) autoOff.markPlayed()
         val mappedStatus = when (exo.playbackState) {
             Player.STATE_BUFFERING -> PlaybackState.STATUS_BUFFERING
             Player.STATE_READY -> if (exo.playWhenReady) {
@@ -387,7 +352,7 @@ class PlaybackManager(
         }
 
         if (exo.playbackState == Player.STATE_ENDED) {
-            releasePlayback(cleanEnd = true)
+            stop()
             return
         }
 
@@ -445,7 +410,6 @@ class PlaybackManager(
     fun refreshStream() {
         val raw = lastRawInput ?: return
         val parsed = MediaUrlParser.parse(raw) ?: return
-        cancelAutoOff()
         retryCount = 0
         val resumePos = if (_state.value.isLive) 0L else (player?.currentPosition?.coerceAtLeast(0L) ?: 0L)
         loadTarget(parsed, raw, resumePos)
@@ -475,11 +439,6 @@ class PlaybackManager(
     }
 
     fun stop() {
-        releasePlayback(cleanEnd = false)
-    }
-
-    private fun releasePlayback(cleanEnd: Boolean) {
-        sourceActive = false
         loadJob?.cancel()
         loadJob = null
         tickerJob?.cancel()
@@ -492,7 +451,6 @@ class PlaybackManager(
         player = null
         trackSelector = null
         releaseWakeLock()
-        autoOff.finishSession(cleanEnd)
         _state.update {
             PlaybackState(
                 status = PlaybackState.STATUS_IDLE,
@@ -504,7 +462,6 @@ class PlaybackManager(
     }
 
     fun shutdown() {
-        cancelAutoOff()
         stop()
         scope.cancel()
     }
@@ -515,7 +472,6 @@ class PlaybackManager(
             while (isActive) {
                 delay(1000L)
                 val exo = player ?: break
-                if (!sourceActive) continue
                 if (exo.playbackState == Player.STATE_READY || exo.playbackState == Player.STATE_BUFFERING) {
                     _state.update {
                         it.copy(
@@ -550,58 +506,5 @@ class PlaybackManager(
             }
         }
         wakeLock = null
-    }
-}
-
-internal class PlaybackAutoOff(
-    private val scope: CoroutineScope,
-    private val enabled: () -> Boolean,
-    private val requestOff: () -> Unit,
-    private val clearRequest: () -> Unit,
-    private val waitOneSecond: suspend () -> Unit = { delay(1_000L) }
-) {
-    private val _remainingSeconds = MutableStateFlow(0)
-    val remainingSeconds: StateFlow<Int> = _remainingSeconds.asStateFlow()
-    private var played = false
-    private var countdown: Job? = null
-
-    fun resetSession() {
-        played = false
-    }
-
-    fun markPlayed() {
-        played = true
-    }
-
-    fun finishSession(cleanEnd: Boolean) {
-        val shouldArm = cleanEnd && played && enabled()
-        played = false
-        if (!shouldArm) return
-
-        val job = scope.launch(start = CoroutineStart.LAZY) {
-            for (seconds in COUNTDOWN_SECONDS downTo 1) {
-                if (!enabled()) {
-                    _remainingSeconds.value = 0
-                    return@launch
-                }
-                _remainingSeconds.value = seconds
-                waitOneSecond()
-            }
-            if (enabled()) requestOff()
-            _remainingSeconds.value = 0
-        }
-        countdown = job
-        job.start()
-    }
-
-    fun cancel() {
-        countdown?.cancel()
-        countdown = null
-        clearRequest()
-        _remainingSeconds.value = 0
-    }
-
-    private companion object {
-        const val COUNTDOWN_SECONDS = 60
     }
 }

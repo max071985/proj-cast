@@ -78,10 +78,6 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (playbackManager.autoOffRemainingSeconds.value > 0) {
-                    playbackManager.cancelAutoOff()
-                    return
-                }
                 if (isQrFocusOpen) {
                     closeQrFocus()
                     return
@@ -113,15 +109,6 @@ class MainActivity : AppCompatActivity() {
         binding.btnDialToggle.setOnClickListener(dialToggleClickListener)
         binding.btnOnboardingDialToggle.setOnClickListener(dialToggleClickListener)
         updateDialButton()
-
-        val autoOffToggle = View.OnClickListener {
-            prefs.autoOffEnabled = !prefs.autoOffEnabled
-            if (!prefs.autoOffEnabled) playbackManager.cancelAutoOff()
-        }
-        binding.btnAutoOffToggle.setOnClickListener(autoOffToggle)
-        binding.btnOnboardingAutoOffToggle.setOnClickListener(autoOffToggle)
-        binding.btnCancelAutoOff.setOnClickListener { playbackManager.cancelAutoOff() }
-        updateAutoOffButtons()
 
         binding.btnAllowUpdates.setOnClickListener {
             runtime.diagServer.armOtaWindow()
@@ -253,16 +240,6 @@ class MainActivity : AppCompatActivity() {
                         renderPlaybackState(state)
                     }
                 }
-                launch {
-                    prefs.autoOffEnabledFlow.collect { enabled ->
-                        updateAutoOffButtons(enabled)
-                    }
-                }
-                launch {
-                    playbackManager.autoOffRemainingSeconds.collect { seconds ->
-                        renderAutoOff(seconds)
-                    }
-                }
             }
         }
     }
@@ -282,9 +259,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (playbackManager.autoOffRemainingSeconds.value > 0) {
-            return super.onKeyDown(keyCode, event)
-        }
         val status = playbackManager.state.value.status
         if (status == PlaybackState.STATUS_IDLE && isQrFocusOpen && keyCode == KeyEvent.KEYCODE_BACK) {
             closeQrFocus()
@@ -335,8 +309,8 @@ class MainActivity : AppCompatActivity() {
         if (isIdle) {
             lastRenderedStatus = state.status
             osdHideJob?.cancel()
-            updateKeepScreenOn()
-            if (!isQrFocusOpen && playbackManager.autoOffRemainingSeconds.value == 0) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (!isQrFocusOpen) {
                 if (prefs.pairedClientCount.value > 0) {
                     binding.btnRefresh.requestFocus()
                 } else {
@@ -348,7 +322,7 @@ class MainActivity : AppCompatActivity() {
 
         closeQrFocus()
 
-        updateKeepScreenOn()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         binding.tvOsdTitle.text = state.title.ifBlank { "ProjCast" }
         val meta = buildString {
             if (state.isLive) append("LIVE · ")
@@ -385,38 +359,6 @@ class MainActivity : AppCompatActivity() {
         binding.btnQualityToggle.text = "Cap: ${prefs.maxHeight}p"
     }
 
-    private fun updateAutoOffButtons(enabled: Boolean = prefs.autoOffEnabled) {
-        val label = if (enabled) "Auto-off: On" else "Auto-off: Off"
-        binding.btnAutoOffToggle.text = label
-        binding.btnOnboardingAutoOffToggle.text = label
-    }
-
-    private fun renderAutoOff(seconds: Int) {
-        val wasVisible = binding.layoutAutoOff.visibility == View.VISIBLE
-        binding.layoutAutoOff.visibility = if (seconds > 0) View.VISIBLE else View.GONE
-        updateKeepScreenOn()
-        if (seconds > 0) {
-            binding.tvAutoOffCountdown.text = "Projector turns off in ${seconds}s"
-            if (!wasVisible) binding.btnCancelAutoOff.requestFocus()
-        } else if (wasVisible && playbackManager.state.value.status == PlaybackState.STATUS_IDLE) {
-            when {
-                isQrFocusOpen -> binding.btnCloseFocusQr.requestFocus()
-                prefs.pairedClientCount.value > 0 -> binding.btnRefresh.requestFocus()
-                else -> binding.btnOnboardingFocusQr.requestFocus()
-            }
-        }
-    }
-
-    private fun updateKeepScreenOn() {
-        if (playbackManager.state.value.status != PlaybackState.STATUS_IDLE ||
-            playbackManager.autoOffRemainingSeconds.value > 0
-        ) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        }
-    }
-
     private fun updateDialButton() {
         val label = if (prefs.dialEnabled) "DIAL: ON" else "DIAL: OFF"
         binding.btnDialToggle.text = label
@@ -428,7 +370,6 @@ class MainActivity : AppCompatActivity() {
         lastPairedState = isPaired
         binding.layoutOnboarding.visibility = if (isPaired) View.GONE else View.VISIBLE
         binding.layoutPairedStatus.visibility = if (isPaired) View.VISIBLE else View.GONE
-        if (playbackManager.autoOffRemainingSeconds.value > 0) return
         if (isPaired) {
             closeQrFocus()
             binding.btnRefresh.requestFocus()

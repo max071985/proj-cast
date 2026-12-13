@@ -53,17 +53,6 @@ class AppPrefs(context: Context) {
             prefs.edit().putBoolean(KEY_DIAL_ENABLED, value).apply()
         }
 
-    private val _autoOffEnabled = MutableStateFlow(prefs.getBoolean(KEY_AUTO_OFF_ENABLED, false))
-    val autoOffEnabledFlow: StateFlow<Boolean> = _autoOffEnabled.asStateFlow()
-
-    var autoOffEnabled: Boolean
-        get() = _autoOffEnabled.value
-        @Synchronized
-        set(value) {
-            prefs.edit().putBoolean(KEY_AUTO_OFF_ENABLED, value).apply()
-            _autoOffEnabled.value = value
-        }
-
     @Synchronized
     fun getOrCreateTlsKeystorePassword(): CharArray {
         val existing = SecretStore.getSecret(prefs, KEY_TLS_PASSWORD)
@@ -265,7 +254,6 @@ class AppPrefs(context: Context) {
         private const val KEY_SESSION_TOKENS = "session_tokens_enc"
         private const val KEY_TLS_PASSWORD = "tls_keystore_password_enc"
         private const val KEY_DIAL_ENABLED = "dial_enabled"
-        private const val KEY_AUTO_OFF_ENABLED = "auto_off_enabled"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LOUNGE_SCREEN_ID = "lounge_screen_id"
         private const val KEY_MAX_HEIGHT = "max_height"
