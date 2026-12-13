@@ -70,6 +70,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -289,6 +290,35 @@ fun CompanionScreen(client: ProjectorClient) {
                         onVolumeDrag = { client.onVolumeDrag(it) },
                         onVolumeCommit = { client.onVolumeCommit(it) }
                     )
+
+                    state.autoOffEnabled?.let { enabled ->
+                        val connected = connStatus == ConnectionStatus.CONNECTED
+                        Column {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    "Turn off projector automatically after playback",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Switch(
+                                    checked = enabled,
+                                    enabled = connected,
+                                    onCheckedChange = {
+                                        client.sendControl("auto_off_enabled", if (it) 1L else 0L)
+                                    }
+                                )
+                            }
+                            if (connected && state.autoOffRemainingSeconds > 0) {
+                                Text("Projector turns off in ${state.autoOffRemainingSeconds} s")
+                                TextButton(onClick = { client.sendControl("cancel_auto_off") }) {
+                                    Text("Cancel turning off")
+                                }
+                            }
+                        }
+                    }
 
                     CastStreamCard(
                         input = streamInput,

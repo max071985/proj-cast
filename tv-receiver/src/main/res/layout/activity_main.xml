@@ -193,10 +193,23 @@
                     android:id="@+id/btnOnboardingDialToggle"
                     android:layout_width="wrap_content"
                     android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
                     android:background="@drawable/bg_tv_button"
                     android:focusable="true"
                     android:paddingHorizontal="14dp"
                     android:text="DIAL: ON"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/btnOnboardingAutoOffToggle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="14dp"
+                    android:text="Auto-off: Off"
                     android:textAllCaps="false"
                     android:textColor="#FFFFFF"
                     android:textSize="14sp" />
@@ -256,6 +269,19 @@
                         android:textColor="#E2E8F0"
                         android:textSize="15sp" />
                 </LinearLayout>
+
+                <Button
+                    android:id="@+id/btnAutoOffToggle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="44dp"
+                    android:layout_marginHorizontal="12dp"
+                    android:background="@drawable/bg_tv_button"
+                    android:focusable="true"
+                    android:paddingHorizontal="14dp"
+                    android:text="Auto-off: Off"
+                    android:textAllCaps="false"
+                    android:textColor="#FFFFFF"
+                    android:textSize="14sp" />
 
                 <ImageView
                     android:id="@+id/ivQrCode"
@@ -582,4 +608,36 @@
         </LinearLayout>
     </FrameLayout>
 
+    <LinearLayout
+        android:id="@+id/layoutAutoOff"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_margin="28dp"
+        android:background="@drawable/bg_tv_card"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:padding="14dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/tvAutoOffCountdown"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="14dp"
+            android:textColor="#FFFFFF"
+            android:textSize="16sp" />
+
+        <Button
+            android:id="@+id/btnCancelAutoOff"
+            android:layout_width="wrap_content"
+            android:layout_height="44dp"
+            android:background="@drawable/bg_tv_button"
+            android:focusable="true"
+            android:paddingHorizontal="14dp"
+            android:text="Cancel turning off"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp" />
+    </LinearLayout>
 </FrameLayout>

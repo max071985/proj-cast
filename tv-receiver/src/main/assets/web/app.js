@@ -109,6 +109,7 @@
       ws = null;
     }
     wsAuthed = false;
+    document.getElementById('autoOffControls').classList.add('hidden');
     if (!authToken) {
       document.getElementById('wsBadge').textContent = 'Pairing needed';
       showPairCard(true);
@@ -138,6 +139,7 @@
     socket.onclose = (ev) => {
       if (ws !== socket) return;
       wsAuthed = false;
+      document.getElementById('autoOffControls').classList.add('hidden');
       if (ev.code === 1008) {
         document.getElementById('wsBadge').textContent = 'Unauthorized';
         authToken = '';
@@ -223,6 +225,13 @@
     document.getElementById('npTitle').textContent = s.title || 'Nothing playing';
     document.getElementById('npSub').textContent = s.subtitle || (s.sourceType || 'Ready');
     document.getElementById('npErr').textContent = s.error || '';
+
+    const remaining = s.autoOffRemainingSeconds ?? 0;
+    document.getElementById('autoOffControls').classList.toggle('hidden', typeof s.autoOffEnabled !== 'boolean');
+    document.getElementById('autoOffEnabled').checked = s.autoOffEnabled === true;
+    document.getElementById('autoOffCountdown').classList.toggle('hidden', remaining <= 0);
+    document.getElementById('autoOffRemaining').textContent =
+      remaining > 0 ? 'Projector turns off in ' + remaining + ' s' : '';
 
     const seek = document.getElementById('seekBar');
     seek.disabled = !!s.isLive || !s.durationMs;
@@ -437,6 +446,10 @@
     document.getElementById('btnGoLive').addEventListener('click', () => sendCtrl('live'));
     document.getElementById('btnRefreshStream').addEventListener('click', () => sendCtrl('refresh'));
     document.getElementById('btnStop').addEventListener('click', () => sendCtrl('stop'));
+    document.getElementById('autoOffEnabled').addEventListener('change', (event) => {
+      sendCtrl('auto_off_enabled', event.target.checked ? 1 : 0);
+    });
+    document.getElementById('btnCancelAutoOff').addEventListener('click', () => sendCtrl('cancel_auto_off'));
 
     const volEl = document.getElementById('volBar');
     volEl.addEventListener('pointerdown', () => { isDraggingVol = true; });

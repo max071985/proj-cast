@@ -5,6 +5,7 @@ import com.projcast.tv.discovery.SsdpDialResponder
 import com.projcast.tv.discovery.registerDialRoutes
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
+import com.projcast.tv.player.ProjectorPower
 import com.projcast.tv.youtube.LoungeSessionClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -49,6 +50,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -57,6 +59,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -581,7 +586,7 @@ class ParityDiagServer(
                 }
 
                 get("/api/state") {
-                    call.respond(HttpStatusCode.OK, playbackManager.state.value)
+                    call.respond(HttpStatusCode.OK, publicPlaybackState())
                 }
 
                 post("/api/play") {
@@ -595,13 +600,18 @@ class ParityDiagServer(
                         onWakePlayerUi()
                         playbackManager.playUrl(trimmedUrl)
                     }
-                    call.respond(HttpStatusCode.OK, playbackManager.state.value)
+                    call.respond(HttpStatusCode.OK, publicPlaybackState())
                 }
 
                 post("/api/control") {
                     val req = receiveBoundedJson<ControlRequest>(call, MAX_JSON_BODY_BYTES) ?: return@post
                     handleControl(req)
-                    call.respond(HttpStatusCode.OK, playbackManager.state.value)
+                    call.respond(HttpStatusCode.OK, publicPlaybackState())
+                }
+
+                post("/api/power/claim") {
+                    val off = withContext(Dispatchers.Main) { ProjectorPower.claim() }
+                    call.respond(HttpStatusCode.OK, mapOf("off" to off))
                 }
 
                 get("/api/favorites") {
@@ -717,8 +727,14 @@ class ParityDiagServer(
                     }
                     try {
                         val senderJob = launch {
-                            playbackManager.state.collectLatest { state ->
-                                send(Frame.Text(compactJson.encodeToString<PlaybackState>(state)))
+                            combine(
+                                playbackManager.state,
+                                playbackManager.autoOffRemainingSeconds,
+                                playbackManager.prefs.autoOffEnabledFlow
+                            ) { state, remainingSeconds, enabled ->
+                                publicPlaybackState(state, remainingSeconds, enabled)
+                            }.collectLatest { state ->
+                                send(Frame.Text(compactJson.encodeToString(state)))
                             }
                         }
                         try {
@@ -949,6 +965,17 @@ class ParityDiagServer(
         }.start(wait = false)
     }
 
+    private fun publicPlaybackState(
+        state: PlaybackState = playbackManager.state.value,
+        remainingSeconds: Int = playbackManager.autoOffRemainingSeconds.value,
+        autoOffEnabled: Boolean = playbackManager.prefs.autoOffEnabled
+    ): JsonObject = JsonObject(
+        compactJson.encodeToJsonElement(PlaybackState.serializer(), state).jsonObject + mapOf(
+            "autoOffEnabled" to JsonPrimitive(autoOffEnabled),
+            "autoOffRemainingSeconds" to JsonPrimitive(remainingSeconds)
+        )
+    )
+
     private suspend fun handleControl(req: ControlRequest) {
         withContext(Dispatchers.Main) {
             when (req.action.lowercase()) {
@@ -962,6 +989,14 @@ class ParityDiagServer(
                 "seek_by" -> req.value?.let { playbackManager.seekBy(it) }
                 "volume" -> req.value?.let { playbackManager.setVolumePercent(it.toInt()) }
                 "quality" -> req.value?.let { playbackManager.setMaxHeight(it.toInt()) }
+                "cancel_auto_off" -> playbackManager.cancelAutoOff()
+                "auto_off_enabled" -> {
+                    val value = req.value
+                    if (value == 0L || value == 1L) {
+                        playbackManager.prefs.autoOffEnabled = value == 1L
+                        if (value == 0L) playbackManager.cancelAutoOff()
+                    }
+                }
             }
         }
     }

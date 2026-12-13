@@ -14,7 +14,9 @@ data class PlaybackState(
     val durationMs: Long = 0L,
     val volumePercent: Int = 100,
     val maxHeight: Int = 1080,
-    val error: String? = null
+    val error: String? = null,
+    val autoOffEnabled: Boolean? = null,
+    val autoOffRemainingSeconds: Int = 0
 ) {
     companion object {
         const val STATUS_IDLE = "IDLE"

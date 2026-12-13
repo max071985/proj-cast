@@ -22,6 +22,9 @@ Hardware-accelerated Android TV Cast receiver (`tv-receiver`) and Android Phone 
    - **TV / Projector:** Select **Check Update** on the TV standby screen.
    - **Phone:** Open **Settings** (gear icon) and tap **Check for Updates**.
 
+To deliver automatic shutdown requests through an always-on ADB host, see the
+[ProjCast power delivery host setup](docs/projector-power-host.md).
+
 ## Local Build & Test
 
 Requires **JDK 17–21** (e.g., Temurin 21) and Android SDK 36 (`compileSdk = 36`, `minSdk = 28`, `targetSdk = 35`):
