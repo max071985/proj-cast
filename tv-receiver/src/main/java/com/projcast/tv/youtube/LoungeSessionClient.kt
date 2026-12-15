@@ -504,7 +504,10 @@ class LoungeSessionClient(
                 queueVideoIds.clear()
                 queueIndex = 0
                 activeListId = null
-                withContext(Dispatchers.Main) { playbackManager.stop() }
+                val cur = playbackManager.state.value
+                if (cur.sourceType.startsWith("YOUTUBE", ignoreCase = true) && cur.status != PlaybackState.STATUS_IDLE) {
+                    withContext(Dispatchers.Main) { playbackManager.stop() }
+                }
             }
             "seekTo" -> if (obj != null) {
                 val newTimeSec = str(obj, "newTime")?.toDoubleOrNull() ?: return

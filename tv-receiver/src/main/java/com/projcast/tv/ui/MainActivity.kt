@@ -26,6 +26,7 @@ import com.projcast.tv.diag.OtaUpdater
 import com.projcast.tv.diag.SsdpStats
 import com.projcast.tv.diag.UpdateCheckResult
 import com.projcast.tv.media.AppPrefs
+import com.projcast.tv.player.PlaybackAutoOffController
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
 import com.projcast.tv.power.ProjCastPowerService
@@ -82,7 +83,8 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (playbackManager.state.value.autoOffRemainingSeconds > 0) {
+                val st = playbackManager.state.value
+                if (st.autoOffRemainingSeconds > 0 || st.autoOffPoweringOff) {
                     playbackManager.cancelAutoOff()
                     return
                 }
@@ -201,7 +203,16 @@ class MainActivity : AppCompatActivity() {
                         val pin = runtime.diagServer.currentPairingPin()
                         val tls = runtime.diagServer.currentTlsBundle()
                         val (diag, qrBitmaps) = withContext(Dispatchers.Default) {
-                            val collected = HardwareProbe.collect(this@MainActivity, ssdp, lounge.toPublic())
+                            val collected = HardwareProbe.collect(
+                                this@MainActivity,
+                                ssdp,
+                                lounge.toPublic(),
+                                HardwareProbe.collectAutoOffDiagnostics(
+                                    this@MainActivity,
+                                    prefs,
+                                    ProjCastPowerService.isReady()
+                                )
+                            )
                             val ip = collected.network.ipv4Address ?: "<no-lan-ip>"
                             val qrPayload = "projcast://pair?ip=$ip&port=8443&code=$pin&fp=${tls.spkiSha256Hex}"
                             val bitmaps = if (ip != "<no-lan-ip>") {
@@ -294,7 +305,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val currentState = playbackManager.state.value
-        if (currentState.autoOffRemainingSeconds > 0 && keyCode == KeyEvent.KEYCODE_BACK) {
+        if ((currentState.autoOffRemainingSeconds > 0 || currentState.autoOffPoweringOff) &&
+            keyCode == KeyEvent.KEYCODE_BACK
+        ) {
             playbackManager.cancelAutoOff()
             return true
         }
@@ -303,7 +316,10 @@ class MainActivity : AppCompatActivity() {
             closeQrFocus()
             return true
         }
-        if (currentState.autoOffRemainingSeconds == 0 && status != PlaybackState.STATUS_IDLE) {
+        if (currentState.autoOffRemainingSeconds == 0 &&
+            !currentState.autoOffPoweringOff &&
+            status != PlaybackState.STATUS_IDLE
+        ) {
             when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER,
@@ -341,7 +357,8 @@ class MainActivity : AppCompatActivity() {
     private fun renderPlaybackState(state: PlaybackState) {
         updateAutoOffButton(state)
 
-        val autoOffSummaryKey = "${state.autoOffEnabled}|${state.autoOffGraceSeconds}|${state.autoOffReady}"
+        val autoOffSummaryKey = "${state.autoOffEnabled}|${state.autoOffGraceSeconds}|" +
+            "${state.autoOffReady}|${state.autoOffPoweringOff}|${state.autoOffError}"
         if (autoOffSummaryKey != lastAutoOffSummaryKey) {
             lastAutoOffSummaryKey = autoOffSummaryKey
             diagRefreshSignal.tryEmit(Unit)
@@ -357,13 +374,17 @@ class MainActivity : AppCompatActivity() {
             lastShownAutoOffError = null
         }
 
-        val showAutoOffOverlay = state.autoOffRemainingSeconds > 0
+        val showAutoOffOverlay = state.autoOffRemainingSeconds > 0 || state.autoOffPoweringOff
         binding.layoutAutoOffOverlay.visibility = if (showAutoOffOverlay) View.VISIBLE else View.GONE
         if (showAutoOffOverlay) {
-            binding.tvAutoOffReason.text = state.autoOffReason ?: "Stream ended"
-            binding.tvAutoOffCountdown.text = "${state.autoOffRemainingSeconds}s"
+            binding.tvAutoOffReason.text = state.autoOffReason
+                ?: if (state.autoOffPoweringOff) PlaybackAutoOffController.POWERING_OFF_MESSAGE else "Stream ended"
+            binding.tvAutoOffCountdown.text =
+                if (state.autoOffRemainingSeconds > 0) "${state.autoOffRemainingSeconds}s" else "..."
             binding.pbAutoOffProgress.max = state.autoOffTotalSeconds.coerceAtLeast(1)
-            binding.pbAutoOffProgress.progress = state.autoOffRemainingSeconds
+            binding.pbAutoOffProgress.progress =
+                if (state.autoOffRemainingSeconds > 0) state.autoOffRemainingSeconds else 0
+            binding.btnPowerOffNow.isEnabled = !state.autoOffPoweringOff
             if (!isAutoOffOverlayVisible) {
                 isAutoOffOverlayVisible = true
                 binding.btnCancelAutoOff.requestFocus()
@@ -630,6 +651,19 @@ class MainActivity : AppCompatActivity() {
             val powerStatus = if (ProjCastPowerService.isReady()) "READY" else "SETUP NEEDED (Accessibility)"
             val autoOffSummary = if (prefs.autoOffEnabled) "ON (${prefs.autoOffGraceSeconds}s)" else "OFF"
             appendLine("Power  : $powerStatus · Auto-Off: $autoOffSummary")
+            playbackManager.state.value.autoOffError?.takeIf { it.isNotBlank() }?.let { err ->
+                appendLine("AutoOffErr: $err")
+            }
+            diag.autoOff?.lastProcessExit?.let { exitInfo ->
+                appendLine("LastExit: $exitInfo")
+            }
+            val recent = diag.autoOff?.recentEvents.orEmpty().takeLast(3)
+            if (recent.isNotEmpty()) {
+                appendLine("AutoOffLog:")
+                for (ev in recent) {
+                    appendLine("  $ev")
+                }
+            }
             appendLine("OTA OK : ${diag.canInstallUpdates} (armed=${if (otaRemaining > 0) "${otaRemaining}s" else "no"})")
             if (otaRemaining > 0 && otaCode != null) {
                 appendLine("OTA Code: $otaCode")

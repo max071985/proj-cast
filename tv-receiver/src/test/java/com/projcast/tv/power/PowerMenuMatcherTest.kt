@@ -1,6 +1,8 @@
 package com.projcast.tv.power
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PowerMenuMatcherTest {
@@ -49,5 +51,24 @@ class PowerMenuMatcherTest {
             PowerMenuMatcher.MatchKind.POWER_SUBMENU,
             PowerMenuMatcher.classifyLabel("Opciones de energía", null, primary, submenu)
         )
+    }
+
+    @Test
+    fun recognizesShuttingDownProgressAndConfirmButtonsWithoutFalsePositives() {
+        val shuttingDown = PowerMenuMatcher.buildShuttingDownLabels("Apagando…")
+
+        assertTrue(PowerMenuMatcher.isShuttingDownLabel("Shutting down...", null, shuttingDown))
+        assertTrue(PowerMenuMatcher.isShuttingDownLabel("Powering off", null, shuttingDown))
+        assertTrue(PowerMenuMatcher.isShuttingDownLabel("Apagando...", null, shuttingDown))
+        assertFalse(PowerMenuMatcher.isShuttingDownLabel("Power off", null, shuttingDown))
+        assertFalse(PowerMenuMatcher.isShuttingDownLabel("Shutdown", null, shuttingDown))
+        assertFalse(PowerMenuMatcher.isShuttingDownLabel("Restart", null, shuttingDown))
+
+        assertTrue(PowerMenuMatcher.isConfirmActionLabel("OK", null))
+        assertTrue(PowerMenuMatcher.isConfirmActionLabel("Confirm", null))
+        assertTrue(PowerMenuMatcher.isConfirmActionLabel("Yes", null))
+        assertFalse(PowerMenuMatcher.isConfirmActionLabel("Cancel", null))
+        assertFalse(PowerMenuMatcher.isConfirmActionLabel("Restart", null))
+        assertFalse(PowerMenuMatcher.isConfirmActionLabel("Power off", null))
     }
 }

@@ -77,6 +77,7 @@ class ProjCastRuntime private constructor(context: Context) {
             loungeClient.start()
         }
         diagServer.start()
+        playbackManager.checkStartupAutoOffRecovery()
     }
 
     fun setDialEnabled(enabled: Boolean) {

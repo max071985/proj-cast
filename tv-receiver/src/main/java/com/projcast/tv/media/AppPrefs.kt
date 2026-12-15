@@ -1,7 +1,11 @@
 package com.projcast.tv.media
 
+import android.annotation.SuppressLint
 import android.content.Context
 import com.projcast.tv.diag.ServerSecurity
+import com.projcast.tv.player.ActiveSessionMarker
+import com.projcast.tv.player.AutoOffLogEntry
+import com.projcast.tv.player.PendingTeardownMarker
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -250,6 +254,63 @@ class AppPrefs(context: Context) {
         return updated
     }
 
+    @SuppressLint("ApplySharedPref")
+    @Synchronized
+    fun setPendingAutoOffTeardown(marker: PendingTeardownMarker) {
+        prefs.edit().putString(KEY_PENDING_AUTO_OFF_TEARDOWN, json.encodeToString(marker)).commit()
+    }
+
+    @Synchronized
+    fun getPendingAutoOffTeardown(): PendingTeardownMarker? {
+        val raw = prefs.getString(KEY_PENDING_AUTO_OFF_TEARDOWN, null) ?: return null
+        return runCatching { json.decodeFromString<PendingTeardownMarker>(raw) }.getOrNull()
+    }
+
+    @SuppressLint("ApplySharedPref")
+    @Synchronized
+    fun clearPendingAutoOffTeardown() {
+        if (prefs.contains(KEY_PENDING_AUTO_OFF_TEARDOWN)) {
+            prefs.edit().remove(KEY_PENDING_AUTO_OFF_TEARDOWN).commit()
+        }
+    }
+
+    @SuppressLint("ApplySharedPref")
+    @Synchronized
+    fun setActivePlaybackSession(marker: ActiveSessionMarker) {
+        prefs.edit().putString(KEY_ACTIVE_PLAYBACK_SESSION, json.encodeToString(marker)).commit()
+    }
+
+    @Synchronized
+    fun getActivePlaybackSession(): ActiveSessionMarker? {
+        val raw = prefs.getString(KEY_ACTIVE_PLAYBACK_SESSION, null) ?: return null
+        return runCatching { json.decodeFromString<ActiveSessionMarker>(raw) }.getOrNull()
+    }
+
+    @SuppressLint("ApplySharedPref")
+    @Synchronized
+    fun clearActivePlaybackSession() {
+        if (prefs.contains(KEY_ACTIVE_PLAYBACK_SESSION)) {
+            prefs.edit().remove(KEY_ACTIVE_PLAYBACK_SESSION).commit()
+        }
+    }
+
+    @SuppressLint("ApplySharedPref")
+    @Synchronized
+    fun recordAutoOffEvent(event: String, detail: String, timestampMs: Long = System.currentTimeMillis()) {
+        val updated = (getAutoOffHistory() + AutoOffLogEntry(
+            timestampMs = timestampMs,
+            event = event.trim().take(32),
+            detail = detail.trim().take(160)
+        )).takeLast(MAX_AUTO_OFF_HISTORY)
+        prefs.edit().putString(KEY_AUTO_OFF_HISTORY, json.encodeToString(updated)).commit()
+    }
+
+    @Synchronized
+    fun getAutoOffHistory(): List<AutoOffLogEntry> {
+        val raw = prefs.getString(KEY_AUTO_OFF_HISTORY, null) ?: return emptyList()
+        return runCatching { json.decodeFromString<List<AutoOffLogEntry>>(raw) }.getOrDefault(emptyList())
+    }
+
     private fun saveFavorites(list: List<String>) {
         prefs.edit().putString(KEY_FAVORITES, json.encodeToString(list)).apply()
     }
@@ -278,6 +339,10 @@ class AppPrefs(context: Context) {
         private const val KEY_DIAL_ENABLED = "dial_enabled"
         private const val KEY_AUTO_OFF_ENABLED = "auto_off_enabled"
         private const val KEY_AUTO_OFF_GRACE_SECONDS = "auto_off_grace_seconds"
+        private const val KEY_PENDING_AUTO_OFF_TEARDOWN = "pending_auto_off_teardown"
+        private const val KEY_ACTIVE_PLAYBACK_SESSION = "active_playback_session"
+        private const val KEY_AUTO_OFF_HISTORY = "auto_off_history"
+        private const val MAX_AUTO_OFF_HISTORY = 6
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LOUNGE_SCREEN_ID = "lounge_screen_id"
         private const val KEY_MAX_HEIGHT = "max_height"

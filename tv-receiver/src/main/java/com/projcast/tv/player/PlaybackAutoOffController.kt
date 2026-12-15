@@ -18,6 +18,7 @@ enum class StreamStopReason(
     STREAM_OFFLINE("Stream went offline", true),
     STREAM_STALLED("Stream stalled", true),
     REMOTE_DISCONNECTED("Cast disconnected", true),
+    CRASH_RECOVERED("Playback interrupted", true),
     USER_MANUAL("Stopped", false),
     INITIAL_LOAD_ERROR("Load failed", false)
 }
@@ -26,7 +27,8 @@ data class AutoOffCountdownState(
     val remainingSeconds: Int = 0,
     val totalSeconds: Int = 0,
     val reason: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val isPoweringOff: Boolean = false
 )
 
 class PlaybackAutoOffController(
@@ -112,8 +114,10 @@ class PlaybackAutoOffController(
                 remainingSeconds = 0,
                 totalSeconds = 0,
                 reason = POWERING_OFF_MESSAGE,
-                error = null
+                error = null,
+                isPoweringOff = true
             )
+            countdownJob = null
             onTriggerShutdown()
         }
         countdownJob = job
@@ -139,7 +143,7 @@ class PlaybackAutoOffController(
             if (_state.value.error != null) {
                 _state.value = _state.value.copy(error = null)
             }
-        } else if (_state.value.remainingSeconds > 0) {
+        } else if (_state.value.remainingSeconds > 0 || _state.value.isPoweringOff) {
             countdownJob?.cancel()
             countdownJob = null
             _state.value = AutoOffCountdownState(error = DISCONNECTED_MESSAGE)
@@ -155,7 +159,10 @@ class PlaybackAutoOffController(
     fun markPoweringOff() {
         countdownJob?.cancel()
         countdownJob = null
-        _state.value = AutoOffCountdownState(reason = POWERING_OFF_MESSAGE)
+        _state.value = AutoOffCountdownState(
+            reason = POWERING_OFF_MESSAGE,
+            isPoweringOff = true
+        )
     }
 
     companion object {

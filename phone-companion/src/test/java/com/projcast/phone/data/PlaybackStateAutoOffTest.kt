@@ -37,6 +37,7 @@ class PlaybackStateAutoOffTest {
         assertEquals(0, decoded.autoOffTotalSeconds)
         assertNull(decoded.autoOffReason)
         assertNull(decoded.autoOffError)
+        assertFalse(decoded.autoOffPoweringOff)
     }
 
     @Test
@@ -52,7 +53,8 @@ class PlaybackStateAutoOffTest {
               "autoOffRemainingSeconds": 45,
               "autoOffTotalSeconds": 120,
               "autoOffReason": "Stream went offline",
-              "autoOffError": null
+              "autoOffError": null,
+              "autoOffPoweringOff": true
             }
         """.trimIndent()
 
@@ -64,5 +66,6 @@ class PlaybackStateAutoOffTest {
         assertEquals(120, decoded.autoOffTotalSeconds)
         assertEquals("Stream went offline", decoded.autoOffReason)
         assertNull(decoded.autoOffError)
+        assertTrue(decoded.autoOffPoweringOff)
     }
 }

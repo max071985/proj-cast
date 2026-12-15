@@ -285,11 +285,12 @@ fun CompanionScreen(client: ProjectorClient) {
                         onCheckForUpdates = { triggerAppUpdateCheck() }
                     )
                 } else {
-                    if (state.autoOffRemainingSeconds > 0) {
+                    if (state.autoOffRemainingSeconds > 0 || state.autoOffPoweringOff) {
                         AutoOffCountdownBanner(
                             remainingSeconds = state.autoOffRemainingSeconds,
                             totalSeconds = state.autoOffTotalSeconds,
                             reason = state.autoOffReason,
+                            isPoweringOff = state.autoOffPoweringOff,
                             onCancel = { client.sendControl("cancel_auto_off") }
                         )
                     }
@@ -1492,9 +1493,10 @@ private fun AutoOffCountdownBanner(
     remainingSeconds: Int,
     totalSeconds: Int,
     reason: String?,
+    isPoweringOff: Boolean,
     onCancel: () -> Unit
 ) {
-    val progress = if (totalSeconds > 0) {
+    val progress = if (totalSeconds > 0 && remainingSeconds > 0) {
         (remainingSeconds.toFloat() / totalSeconds.toFloat()).coerceIn(0f, 1f)
     } else {
         0f
@@ -1511,7 +1513,13 @@ private fun AutoOffCountdownBanner(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Turning projector off in ${remainingSeconds}s",
+                text = if (remainingSeconds > 0) {
+                    "Turning projector off in ${remainingSeconds}s"
+                } else if (isPoweringOff) {
+                    "Powering off projector..."
+                } else {
+                    "Turning projector off..."
+                },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onErrorContainer

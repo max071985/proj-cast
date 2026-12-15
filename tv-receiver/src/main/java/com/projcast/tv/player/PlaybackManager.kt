@@ -3,6 +3,7 @@ package com.projcast.tv.player
 import android.content.Context
 import android.media.AudioManager
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -19,6 +20,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.ui.PlayerView
+import com.projcast.tv.diag.HardwareProbe
 import com.projcast.tv.media.AppPrefs
 import com.projcast.tv.media.MediaNetworkGuard
 import com.projcast.tv.media.MediaUrlParser
@@ -41,10 +43,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
@@ -69,7 +73,8 @@ data class PlaybackState(
     val autoOffRemainingSeconds: Int = 0,
     val autoOffTotalSeconds: Int = 0,
     val autoOffReason: String? = null,
-    val autoOffError: String? = null
+    val autoOffError: String? = null,
+    val autoOffPoweringOff: Boolean = false
 ) {
     companion object {
         const val STATUS_IDLE = "IDLE"
@@ -129,10 +134,14 @@ class PlaybackManager(
     private var trackSelector: DefaultTrackSelector? = null
     private var attachedView: PlayerView? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wakeLockAcquiredAtElapsedMs: Long = 0L
     private var tickerJob: Job? = null
     private var loadJob: Job? = null
+    private var recoveryJob: Job? = null
     private var sourceActive = false
-    private var consecutiveBufferingStallSeconds = 0
+    private var activeSessionPersisted = false
+    private var consecutiveStallSeconds = 0
+    private var healthyPlaybackSeconds = 0
     private var lastObservedPositionMs = -1L
 
     private var lastRawInput: String? = null
@@ -143,6 +152,10 @@ class PlaybackManager(
             var prevRemaining = 0
             autoOffController.state.collect { countdown ->
                 if (prevRemaining == 0 && countdown.remainingSeconds > 0) {
+                    prefs.recordAutoOffEvent(
+                        "COUNTDOWN_START",
+                        "${countdown.reason ?: "Stopped"} (${countdown.totalSeconds}s)"
+                    )
                     onWakePlayerUi()
                 }
                 prevRemaining = countdown.remainingSeconds
@@ -158,13 +171,67 @@ class PlaybackManager(
         }
     }
 
+    fun checkStartupAutoOffRecovery() {
+        scope.launch {
+            val pendingTeardown = prefs.getPendingAutoOffTeardown()
+            val activeSession = prefs.getActivePlaybackSession()
+            prefs.clearPendingAutoOffTeardown()
+            prefs.clearActivePlaybackSession()
+            if (pendingTeardown == null && activeSession == null) return@launch
+
+            val bootCount = HardwareProbe.readBootCount(appContext)
+            val lastInvoluntaryExit = HardwareProbe.readLastInvoluntaryExitReason(appContext)
+            val decision = AutoOffRecoveryEvaluator.evaluate(
+                autoOffEnabled = prefs.autoOffEnabled,
+                pendingTeardown = pendingTeardown,
+                activeSession = activeSession,
+                currentBootCount = bootCount,
+                nowMs = System.currentTimeMillis(),
+                lastInvoluntaryExitReason = lastInvoluntaryExit
+            )
+            if (decision == null) {
+                prefs.recordAutoOffEvent(
+                    "RECOVERY_SKIPPED",
+                    "boot=$bootCount, exit=${lastInvoluntaryExit ?: "none"}, on=${prefs.autoOffEnabled}"
+                )
+                return@launch
+            }
+
+            prefs.recordAutoOffEvent("RECOVERY_ARMED", decision.detail)
+            recoveryJob?.cancel()
+            recoveryJob = scope.launch {
+                val ready = if (powerController.isReadyNow()) {
+                    true
+                } else {
+                    withTimeoutOrNull(RECOVERY_WAIT_POWER_SERVICE_MS) {
+                        powerController.isReady.first { it }
+                    } ?: false
+                }
+                if (sourceActive || !prefs.autoOffEnabled) return@launch
+                if (!ready) {
+                    prefs.recordAutoOffEvent(
+                        "RECOVERY_NOT_READY",
+                        "Power Control service did not connect within ${RECOVERY_WAIT_POWER_SERVICE_MS / 1000}s"
+                    )
+                }
+                autoOffController.markActivePlayback()
+                autoOffController.onStreamStopped(decision.reason)
+            }
+        }
+    }
+
     fun attachPlayerView(view: PlayerView?) {
         attachedView = view
         view?.player = player
     }
 
     fun playUrl(rawInput: String, startPositionMs: Long = 0L) {
+        recoveryJob?.cancel()
+        recoveryJob = null
+        powerController.cancelShutdown()
         autoOffController.resetSession()
+        prefs.clearActivePlaybackSession()
+        activeSessionPersisted = false
         val safeLabel = sanitizeDisplayInput(rawInput)
         val parsed = MediaUrlParser.parse(rawInput)
         if (parsed == null) {
@@ -181,7 +248,8 @@ class PlaybackManager(
 
         lastRawInput = rawInput
         retryCount = 0
-        consecutiveBufferingStallSeconds = 0
+        consecutiveStallSeconds = 0
+        healthyPlaybackSeconds = 0
         lastObservedPositionMs = -1L
         loadTarget(parsed, safeLabel, resumePositionMs = startPositionMs.coerceAtLeast(0L))
     }
@@ -207,7 +275,11 @@ class PlaybackManager(
     ) {
         loadJob?.cancel()
         sourceActive = false
-        runCatching { player?.stop() }
+        runCatching {
+            player?.playWhenReady = false
+            player?.stop()
+            player?.clearMediaItems()
+        }
         loadJob = scope.launch {
             val videoId = (parsed as? ParsedMediaTarget.YouTubeVideo)?.videoId
             _state.update {
@@ -277,7 +349,8 @@ class PlaybackManager(
             exo.seekTo(resumePositionMs)
         }
 
-        consecutiveBufferingStallSeconds = 0
+        consecutiveStallSeconds = 0
+        healthyPlaybackSeconds = 0
         lastObservedPositionMs = -1L
         sourceActive = true
 
@@ -335,6 +408,8 @@ class PlaybackManager(
         val exo = ExoPlayer.Builder(appContext)
             .setTrackSelector(selector)
             .setLoadControl(loadControl)
+            .setReleaseTimeoutMs(PLAYER_RELEASE_TIMEOUT_MS)
+            .setDetachSurfaceTimeoutMs(PLAYER_DETACH_SURFACE_TIMEOUT_MS)
             .build()
 
         exo.addListener(object : Player.Listener {
@@ -365,6 +440,8 @@ class PlaybackManager(
                     return
                 }
                 sourceActive = false
+                prefs.clearActivePlaybackSession()
+                activeSessionPersisted = false
                 autoOffController.onStreamStopped(StreamStopReason.INITIAL_LOAD_ERROR)
                 syncWakeLockForSession()
                 _state.update {
@@ -423,10 +500,19 @@ class PlaybackManager(
             Player.STATE_BUFFERING -> PlaybackState.STATUS_BUFFERING
             Player.STATE_READY -> if (exo.playWhenReady) {
                 autoOffController.markActivePlayback()
-                consecutiveBufferingStallSeconds = 0
+                if (!activeSessionPersisted) {
+                    activeSessionPersisted = true
+                    prefs.setActivePlaybackSession(
+                        ActiveSessionMarker(
+                            bootCount = HardwareProbe.readBootCount(appContext),
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                consecutiveStallSeconds = 0
                 PlaybackState.STATUS_PLAYING
             } else {
-                consecutiveBufferingStallSeconds = 0
+                consecutiveStallSeconds = 0
                 PlaybackState.STATUS_PAUSED
             }
             Player.STATE_ENDED -> PlaybackState.STATUS_IDLE
@@ -521,20 +607,55 @@ class PlaybackManager(
     }
 
     fun stop(reason: StreamStopReason = StreamStopReason.USER_MANUAL) {
+        recoveryJob?.cancel()
+        recoveryJob = null
+        val wasPlaying = autoOffController.hadActivePlayback
+        val shouldArmTeardownRecovery = reason.eligibleForAutoOff && wasPlaying && prefs.autoOffEnabled
+        if (shouldArmTeardownRecovery) {
+            prefs.setPendingAutoOffTeardown(
+                PendingTeardownMarker(
+                    reasonLabel = reason.label,
+                    bootCount = HardwareProbe.readBootCount(appContext),
+                    timestampMs = System.currentTimeMillis()
+                )
+            )
+        }
+
         sourceActive = false
-        consecutiveBufferingStallSeconds = 0
+        consecutiveStallSeconds = 0
+        healthyPlaybackSeconds = 0
         lastObservedPositionMs = -1L
         loadJob?.cancel()
         loadJob = null
         tickerJob?.cancel()
         tickerJob = null
-        attachedView?.player = null
-        runCatching {
-            player?.stop()
-            player?.release()
-        }
+
+        val exo = player
+        val view = attachedView
         player = null
         trackSelector = null
+        if (exo != null) {
+            runCatching {
+                exo.playWhenReady = false
+                exo.stop()
+                exo.clearMediaItems()
+            }
+            runCatching { view?.player = null }
+            runCatching { exo.release() }
+        } else {
+            runCatching { view?.player = null }
+        }
+
+        prefs.clearPendingAutoOffTeardown()
+        prefs.clearActivePlaybackSession()
+        activeSessionPersisted = false
+        if (wasPlaying || reason.eligibleForAutoOff) {
+            prefs.recordAutoOffEvent(
+                "STOP",
+                "${reason.label} (played=$wasPlaying, on=${prefs.autoOffEnabled}, ready=${powerController.isReadyNow()})"
+            )
+        }
+
         autoOffController.onStreamStopped(reason)
         val countdown = autoOffController.state.value
         syncWakeLockForSession()
@@ -550,13 +671,19 @@ class PlaybackManager(
                 autoOffRemainingSeconds = countdown.remainingSeconds,
                 autoOffTotalSeconds = countdown.totalSeconds,
                 autoOffReason = countdown.reason,
-                autoOffError = countdown.error
+                autoOffError = countdown.error,
+                autoOffPoweringOff = countdown.isPoweringOff
             )
         }
     }
 
     fun setAutoOffEnabled(enabled: Boolean) {
         prefs.autoOffEnabled = enabled
+        if (!enabled) {
+            recoveryJob?.cancel()
+            recoveryJob = null
+            powerController.cancelShutdown()
+        }
         autoOffController.onEnabledChanged(enabled)
         syncAutoOffIntoState(autoOffController.state.value)
         syncWakeLockForSession()
@@ -568,6 +695,13 @@ class PlaybackManager(
     }
 
     fun cancelAutoOff() {
+        recoveryJob?.cancel()
+        recoveryJob = null
+        powerController.cancelShutdown()
+        val prev = autoOffController.state.value
+        if (prev.remainingSeconds > 0 || prev.isPoweringOff) {
+            prefs.recordAutoOffEvent("COUNTDOWN_CANCEL", "Canceled by user")
+        }
         autoOffController.cancel()
         syncAutoOffIntoState(autoOffController.state.value)
         syncWakeLockForSession()
@@ -582,18 +716,24 @@ class PlaybackManager(
 
     private fun triggerPowerOffInternal() {
         if (!powerController.isReadyNow()) {
+            prefs.recordAutoOffEvent("SHUTDOWN_FAILED", PlaybackAutoOffController.SETUP_REQUIRED_MESSAGE)
             autoOffController.reportShutdownFailure(PlaybackAutoOffController.SETUP_REQUIRED_MESSAGE)
             syncAutoOffIntoState(autoOffController.state.value)
             syncWakeLockForSession()
             return
         }
+        prefs.recordAutoOffEvent("SHUTDOWN_START", "Opening system power menu")
         autoOffController.markPoweringOff()
         syncAutoOffIntoState(autoOffController.state.value)
+        syncWakeLockForSession()
         powerController.requestShutdown { result ->
             scope.launch {
                 when (result) {
-                    is ShutdownResult.Triggered -> Unit
+                    is ShutdownResult.Triggered -> {
+                        prefs.recordAutoOffEvent("SHUTDOWN_TRIGGERED", "System shutdown in progress")
+                    }
                     is ShutdownResult.Failed -> {
+                        prefs.recordAutoOffEvent("SHUTDOWN_FAILED", result.message)
                         autoOffController.reportShutdownFailure(result.message)
                         syncAutoOffIntoState(autoOffController.state.value)
                         syncWakeLockForSession()
@@ -616,13 +756,15 @@ class PlaybackManager(
                 autoOffRemainingSeconds = countdown.remainingSeconds,
                 autoOffTotalSeconds = countdown.totalSeconds,
                 autoOffReason = countdown.reason,
-                autoOffError = countdown.error
+                autoOffError = countdown.error,
+                autoOffPoweringOff = countdown.isPoweringOff
             )
         }
     }
 
     private fun syncWakeLockForSession() {
-        val keepWakeLock = sourceActive || autoOffController.state.value.remainingSeconds > 0
+        val countdown = autoOffController.state.value
+        val keepWakeLock = sourceActive || countdown.remainingSeconds > 0 || countdown.isPoweringOff
         if (keepWakeLock) {
             acquireWakeLock()
         } else {
@@ -644,18 +786,30 @@ class PlaybackManager(
                 val exo = player ?: break
                 if (!sourceActive) break
                 val pos = exo.currentPosition.coerceAtLeast(0L)
-                if (exo.playbackState == Player.STATE_BUFFERING &&
+                if (SystemClock.elapsedRealtime() - wakeLockAcquiredAtElapsedMs >= WAKELOCK_RENEW_INTERVAL_MS) {
+                    acquireWakeLock(forceRenew = true)
+                }
+                val isPlayingOrBuffering = exo.playbackState == Player.STATE_BUFFERING ||
+                    exo.playbackState == Player.STATE_READY
+                if (isPlayingOrBuffering &&
                     exo.playWhenReady &&
                     autoOffController.hadActivePlayback
                 ) {
                     if (lastObservedPositionMs == pos) {
-                        consecutiveBufferingStallSeconds++
+                        consecutiveStallSeconds++
+                        healthyPlaybackSeconds = 0
                     } else {
                         lastObservedPositionMs = pos
-                        consecutiveBufferingStallSeconds = 0
+                        consecutiveStallSeconds = 0
+                        if (exo.playbackState == Player.STATE_READY) {
+                            healthyPlaybackSeconds++
+                            if (healthyPlaybackSeconds >= HEALTHY_RETRY_RESET_SECONDS) {
+                                retryCount = 0
+                            }
+                        }
                     }
-                    if (consecutiveBufferingStallSeconds >= BUFFERING_STALL_TIMEOUT_SECONDS) {
-                        consecutiveBufferingStallSeconds = 0
+                    if (consecutiveStallSeconds >= STALL_TIMEOUT_SECONDS) {
+                        consecutiveStallSeconds = 0
                         val raw = lastRawInput
                         val parsed = raw?.let { MediaUrlParser.parse(it) }
                         if (retryCount < 1 && raw != null && parsed != null) {
@@ -670,7 +824,8 @@ class PlaybackManager(
                     }
                 } else {
                     lastObservedPositionMs = pos
-                    consecutiveBufferingStallSeconds = 0
+                    consecutiveStallSeconds = 0
+                    healthyPlaybackSeconds = 0
                 }
                 if (exo.playbackState == Player.STATE_READY || exo.playbackState == Player.STATE_BUFFERING) {
                     _state.update {
@@ -691,12 +846,16 @@ class PlaybackManager(
         return ((cur * 100f) / maxVol).toInt().coerceIn(0, 100)
     }
 
-    private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val lock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "projcast:playback")
-        lock.setReferenceCounted(false)
-        lock.acquire(6 * 60 * 60 * 1000L)
-        wakeLock = lock
+    private fun acquireWakeLock(forceRenew: Boolean = false) {
+        if (!forceRenew && wakeLock?.isHeld == true) return
+        val lock = wakeLock ?: powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "projcast:playback").apply {
+            setReferenceCounted(false)
+            wakeLock = this
+        }
+        runCatching {
+            lock.acquire(WAKELOCK_TIMEOUT_MS)
+            wakeLockAcquiredAtElapsedMs = SystemClock.elapsedRealtime()
+        }
     }
 
     private fun releaseWakeLock() {
@@ -706,9 +865,16 @@ class PlaybackManager(
             }
         }
         wakeLock = null
+        wakeLockAcquiredAtElapsedMs = 0L
     }
 
     companion object {
-        private const val BUFFERING_STALL_TIMEOUT_SECONDS = 90
+        private const val STALL_TIMEOUT_SECONDS = 90
+        private const val HEALTHY_RETRY_RESET_SECONDS = 30
+        private const val PLAYER_RELEASE_TIMEOUT_MS = 4_000L
+        private const val PLAYER_DETACH_SURFACE_TIMEOUT_MS = 4_000L
+        private const val WAKELOCK_TIMEOUT_MS = 6L * 60L * 60_000L
+        private const val WAKELOCK_RENEW_INTERVAL_MS = 30L * 60_000L
+        private const val RECOVERY_WAIT_POWER_SERVICE_MS = 25_000L
     }
 }

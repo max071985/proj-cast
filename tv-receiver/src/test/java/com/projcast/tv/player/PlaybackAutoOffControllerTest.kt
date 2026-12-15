@@ -29,6 +29,7 @@ class PlaybackAutoOffControllerTest {
 
         assertEquals(0, fixture.controller.state.value.remainingSeconds)
         assertEquals(1, fixture.shutdownCount)
+        assertTrue(fixture.controller.state.value.isPoweringOff)
         assertEquals(PlaybackAutoOffController.POWERING_OFF_MESSAGE, fixture.controller.state.value.reason)
     }
 
@@ -37,7 +38,8 @@ class PlaybackAutoOffControllerTest {
         for (reason in listOf(
             StreamStopReason.STREAM_OFFLINE,
             StreamStopReason.STREAM_STALLED,
-            StreamStopReason.REMOTE_DISCONNECTED
+            StreamStopReason.REMOTE_DISCONNECTED,
+            StreamStopReason.CRASH_RECOVERED
         )) {
             val fixture = Fixture(this)
             fixture.graceSeconds = 30
@@ -120,6 +122,29 @@ class PlaybackAutoOffControllerTest {
         assertEquals(0, fixture.controller.state.value.remainingSeconds)
         assertEquals(PlaybackAutoOffController.DISCONNECTED_MESSAGE, fixture.controller.state.value.error)
         assertEquals(0, fixture.shutdownCount)
+    }
+
+    @Test
+    fun poweringOffStateClearsOnCancelFailureOrDisconnect() = runBlocking {
+        val fixture = Fixture(this)
+        fixture.controller.markPoweringOff()
+        assertTrue(fixture.controller.state.value.isPoweringOff)
+
+        fixture.controller.cancel()
+        assertFalse(fixture.controller.state.value.isPoweringOff)
+
+        fixture.controller.markPoweringOff()
+        assertTrue(fixture.controller.state.value.isPoweringOff)
+        fixture.controller.reportShutdownFailure("Power menu failed")
+        assertFalse(fixture.controller.state.value.isPoweringOff)
+        assertEquals("Power menu failed", fixture.controller.state.value.error)
+
+        fixture.controller.markPoweringOff()
+        assertTrue(fixture.controller.state.value.isPoweringOff)
+        fixture.powerReady = false
+        fixture.controller.onPowerControlReadyChanged(false)
+        assertFalse(fixture.controller.state.value.isPoweringOff)
+        assertEquals(PlaybackAutoOffController.DISCONNECTED_MESSAGE, fixture.controller.state.value.error)
     }
 
     @Test

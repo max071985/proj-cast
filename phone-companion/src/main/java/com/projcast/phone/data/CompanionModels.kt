@@ -21,7 +21,8 @@ data class PlaybackState(
     val autoOffRemainingSeconds: Int = 0,
     val autoOffTotalSeconds: Int = 0,
     val autoOffReason: String? = null,
-    val autoOffError: String? = null
+    val autoOffError: String? = null,
+    val autoOffPoweringOff: Boolean = false
 ) {
     companion object {
         const val STATUS_IDLE = "IDLE"

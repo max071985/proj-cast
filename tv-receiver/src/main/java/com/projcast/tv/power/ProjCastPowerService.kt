@@ -25,6 +25,7 @@ interface PowerShutdownBridge {
     val isReady: StateFlow<Boolean>
     fun isReadyNow(): Boolean
     fun requestShutdown(onResult: (ShutdownResult) -> Unit)
+    fun cancelShutdown() {}
 }
 
 /**
@@ -35,10 +36,22 @@ class ProjCastPowerService : AccessibilityService() {
 
     private data class ShutdownAttempt(
         val deadlineElapsedMs: Long,
+        var dialogAttempts: Int,
+        var clickReadyElapsedMs: Long,
         var clickedPowerSubmenu: Boolean,
+        var clickedPowerOffCount: Int,
+        var lastPowerOffClickElapsedMs: Long,
+        var nextDialogRetryElapsedMs: Long,
         val primaryLabels: Set<String>,
         val submenuLabels: Set<String>,
+        val shuttingDownLabels: Set<String>,
         val onResult: (ShutdownResult) -> Unit
+    )
+
+    private data class SystemPowerLabels(
+        val primaryLabels: Set<String>,
+        val submenuLabels: Set<String>,
+        val shuttingDownLabels: Set<String>
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -48,9 +61,12 @@ class ProjCastPowerService : AccessibilityService() {
         override fun run() {
             val attempt = currentAttempt ?: return
             if (SystemClock.elapsedRealtime() >= attempt.deadlineElapsedMs) {
-                finishAttempt(
-                    ShutdownResult.Failed("Could not find 'Power off' in system power menu")
-                )
+                val msg = if (attempt.clickedPowerOffCount > 0) {
+                    "Power off was clicked (${attempt.clickedPowerOffCount}x) but projector did not shut down"
+                } else {
+                    "Could not find 'Power off' in system power menu"
+                }
+                finishAttempt(ShutdownResult.Failed(msg))
                 return
             }
             if (tryClickPowerOff()) {
@@ -108,12 +124,19 @@ class ProjCastPowerService : AccessibilityService() {
             prev.onResult(ShutdownResult.Failed("Replaced by a newer power-off request"))
         }
 
-        val (primaryLabels, submenuLabels) = resolveSystemPowerLabels()
+        val labels = resolveSystemPowerLabels()
+        val now = SystemClock.elapsedRealtime()
         val attempt = ShutdownAttempt(
-            deadlineElapsedMs = SystemClock.elapsedRealtime() + SHUTDOWN_WINDOW_MS,
+            deadlineElapsedMs = now + TOTAL_SHUTDOWN_WINDOW_MS,
+            dialogAttempts = 1,
+            clickReadyElapsedMs = now + INITIAL_SETTLE_DELAY_MS,
             clickedPowerSubmenu = false,
-            primaryLabels = primaryLabels,
-            submenuLabels = submenuLabels,
+            clickedPowerOffCount = 0,
+            lastPowerOffClickElapsedMs = 0L,
+            nextDialogRetryElapsedMs = now + RETRY_DIALOG_INTERVAL_MS,
+            primaryLabels = labels.primaryLabels,
+            submenuLabels = labels.submenuLabels,
+            shuttingDownLabels = labels.shuttingDownLabels,
             onResult = onResult
         )
         currentAttempt = attempt
@@ -124,9 +147,14 @@ class ProjCastPowerService : AccessibilityService() {
             return
         }
 
-        if (!tryClickPowerOff() && currentAttempt === attempt) {
-            mainHandler.postDelayed(pollRunnable, POLL_INTERVAL_MS)
+        if (currentAttempt === attempt) {
+            mainHandler.postDelayed(pollRunnable, INITIAL_SETTLE_DELAY_MS)
         }
+    }
+
+    private fun cancelCurrentAttempt() {
+        mainHandler.removeCallbacks(pollRunnable)
+        currentAttempt = null
     }
 
     private fun finishAttempt(result: ShutdownResult) {
@@ -138,32 +166,72 @@ class ProjCastPowerService : AccessibilityService() {
 
     private fun tryClickPowerOff(): Boolean {
         val attempt = currentAttempt ?: return true
+        val now = SystemClock.elapsedRealtime()
         val roots = collectAllowedRoots()
-        if (roots.isEmpty()) return false
 
-        val powerOffNode = findMatchingNode(
-            roots = roots,
-            targetKind = PowerMenuMatcher.MatchKind.POWER_OFF,
-            primaryLabels = attempt.primaryLabels,
-            submenuLabels = attempt.submenuLabels
-        )
-        if (powerOffNode != null) {
-            val clicked = clickNodeOrAncestor(powerOffNode)
-            if (clicked) {
-                finishAttempt(ShutdownResult.Triggered)
-                return true
-            }
+        if (roots.isNotEmpty() && containsShuttingDownNode(roots, attempt.shuttingDownLabels)) {
+            finishAttempt(ShutdownResult.Triggered)
+            return true
         }
 
-        if (!attempt.clickedPowerSubmenu) {
-            val submenuNode = findMatchingNode(
+        if (now < attempt.clickReadyElapsedMs) {
+            return false
+        }
+
+        if (roots.isNotEmpty()) {
+            val powerOffNode = findMatchingNode(
                 roots = roots,
-                targetKind = PowerMenuMatcher.MatchKind.POWER_SUBMENU,
+                targetKind = PowerMenuMatcher.MatchKind.POWER_OFF,
                 primaryLabels = attempt.primaryLabels,
                 submenuLabels = attempt.submenuLabels
             )
-            if (submenuNode != null && clickNodeOrAncestor(submenuNode)) {
-                attempt.clickedPowerSubmenu = true
+            if (powerOffNode != null &&
+                (attempt.clickedPowerOffCount == 0 ||
+                    now - attempt.lastPowerOffClickElapsedMs >= RECLICK_COOLDOWN_MS)
+            ) {
+                if (clickNodeOrAncestor(powerOffNode)) {
+                    attempt.clickedPowerOffCount++
+                    attempt.lastPowerOffClickElapsedMs = now
+                    attempt.nextDialogRetryElapsedMs = now + VERIFY_CLICK_TIMEOUT_MS
+                    return false
+                }
+            }
+
+            if (attempt.clickedPowerOffCount > 0 &&
+                now - attempt.lastPowerOffClickElapsedMs >= CONFIRM_DELAY_MS
+            ) {
+                val confirmNode = findConfirmNode(roots)
+                if (confirmNode != null && clickNodeOrAncestor(confirmNode)) {
+                    attempt.lastPowerOffClickElapsedMs = now
+                    attempt.nextDialogRetryElapsedMs = now + VERIFY_CLICK_TIMEOUT_MS
+                    return false
+                }
+            }
+
+            if (!attempt.clickedPowerSubmenu && attempt.clickedPowerOffCount == 0) {
+                val submenuNode = findMatchingNode(
+                    roots = roots,
+                    targetKind = PowerMenuMatcher.MatchKind.POWER_SUBMENU,
+                    primaryLabels = attempt.primaryLabels,
+                    submenuLabels = attempt.submenuLabels
+                )
+                if (submenuNode != null && clickNodeOrAncestor(submenuNode)) {
+                    attempt.clickedPowerSubmenu = true
+                    attempt.clickReadyElapsedMs = now + INITIAL_SETTLE_DELAY_MS
+                    return false
+                }
+            }
+        }
+
+        if (now >= attempt.nextDialogRetryElapsedMs && attempt.dialogAttempts < MAX_DIALOG_ATTEMPTS) {
+            val reopened = runCatching { performGlobalAction(GLOBAL_ACTION_POWER_DIALOG) }.getOrDefault(false)
+            attempt.dialogAttempts++
+            attempt.clickedPowerSubmenu = false
+            attempt.clickReadyElapsedMs = now + INITIAL_SETTLE_DELAY_MS
+            attempt.nextDialogRetryElapsedMs = now + RETRY_DIALOG_INTERVAL_MS
+            if (!reopened && attempt.dialogAttempts >= MAX_DIALOG_ATTEMPTS && attempt.clickedPowerOffCount == 0) {
+                finishAttempt(ShutdownResult.Failed("System rejected power menu retry"))
+                return true
             }
         }
         return false
@@ -187,11 +255,47 @@ class ProjCastPowerService : AccessibilityService() {
         return roots
     }
 
+    private fun containsShuttingDownNode(
+        roots: List<AccessibilityNodeInfo>,
+        shuttingDownLabels: Set<String>
+    ): Boolean {
+        return findFirstNode(roots) { node ->
+            PowerMenuMatcher.isShuttingDownLabel(
+                text = node.text,
+                contentDescription = node.contentDescription,
+                shuttingDownLabels = shuttingDownLabels
+            )
+        } != null
+    }
+
+    private fun findConfirmNode(roots: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        return findFirstNode(roots) { node ->
+            PowerMenuMatcher.isConfirmActionLabel(
+                text = node.text,
+                contentDescription = node.contentDescription
+            )
+        }
+    }
+
     private fun findMatchingNode(
         roots: List<AccessibilityNodeInfo>,
         targetKind: PowerMenuMatcher.MatchKind,
         primaryLabels: Set<String>,
         submenuLabels: Set<String>
+    ): AccessibilityNodeInfo? {
+        return findFirstNode(roots) { node ->
+            PowerMenuMatcher.classifyLabel(
+                text = node.text,
+                contentDescription = node.contentDescription,
+                primaryLabels = primaryLabels,
+                submenuLabels = submenuLabels
+            ) == targetKind
+        }
+    }
+
+    private inline fun findFirstNode(
+        roots: List<AccessibilityNodeInfo>,
+        predicate: (AccessibilityNodeInfo) -> Boolean
     ): AccessibilityNodeInfo? {
         val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         for (root in roots.asReversed()) {
@@ -201,13 +305,7 @@ class ProjCastPowerService : AccessibilityService() {
         while (stack.isNotEmpty() && visited < MAX_VISITED_NODES) {
             val (node, depth) = stack.removeLast()
             visited++
-            val kind = PowerMenuMatcher.classifyLabel(
-                text = node.text,
-                contentDescription = node.contentDescription,
-                primaryLabels = primaryLabels,
-                submenuLabels = submenuLabels
-            )
-            if (kind == targetKind) {
+            if (predicate(node)) {
                 return node
             }
             if (depth < MAX_TREE_DEPTH) {
@@ -239,19 +337,30 @@ class ProjCastPowerService : AccessibilityService() {
         return false
     }
 
-    private fun resolveSystemPowerLabels(): Pair<Set<String>, Set<String>> {
+    private fun resolveSystemPowerLabels(): SystemPowerLabels {
         val sysRes = Resources.getSystem()
         val powerOffId = sysRes.getIdentifier("global_action_power_off", "string", "android")
         val powerOptionsId = sysRes.getIdentifier("global_action_power_options", "string", "android")
+        val shutdownProgressId = sysRes.getIdentifier("shutdown_progress", "string", "android")
         val powerOffLabel = if (powerOffId != 0) runCatching { sysRes.getString(powerOffId) }.getOrNull() else null
         val powerOptionsLabel = if (powerOptionsId != 0) runCatching { sysRes.getString(powerOptionsId) }.getOrNull() else null
-        return PowerMenuMatcher.buildPrimaryPowerOffLabels(powerOffLabel) to
-            PowerMenuMatcher.buildSubmenuPowerLabels(powerOptionsLabel)
+        val shutdownProgressLabel = if (shutdownProgressId != 0) runCatching { sysRes.getString(shutdownProgressId) }.getOrNull() else null
+        return SystemPowerLabels(
+            primaryLabels = PowerMenuMatcher.buildPrimaryPowerOffLabels(powerOffLabel),
+            submenuLabels = PowerMenuMatcher.buildSubmenuPowerLabels(powerOptionsLabel),
+            shuttingDownLabels = PowerMenuMatcher.buildShuttingDownLabels(shutdownProgressLabel)
+        )
     }
 
     companion object {
-        private const val SHUTDOWN_WINDOW_MS = 5_000L
-        private const val POLL_INTERVAL_MS = 200L
+        private const val TOTAL_SHUTDOWN_WINDOW_MS = 18_000L
+        private const val INITIAL_SETTLE_DELAY_MS = 350L
+        private const val POLL_INTERVAL_MS = 250L
+        private const val RECLICK_COOLDOWN_MS = 1_500L
+        private const val CONFIRM_DELAY_MS = 500L
+        private const val VERIFY_CLICK_TIMEOUT_MS = 5_000L
+        private const val RETRY_DIALOG_INTERVAL_MS = 5_000L
+        private const val MAX_DIALOG_ATTEMPTS = 3
         private const val MAX_TREE_DEPTH = 24
         private const val MAX_VISITED_NODES = 256
         private const val MAX_PARENT_HOPS = 6
@@ -303,6 +412,11 @@ class ProjCastPowerService : AccessibilityService() {
                     } else {
                         service.startShutdownAttempt(onResult)
                     }
+                }
+            }
+            override fun cancelShutdown() {
+                mainHandler.post {
+                    activeInstance?.cancelCurrentAttempt()
                 }
             }
         }

@@ -5,6 +5,7 @@ import com.projcast.tv.discovery.SsdpDialResponder
 import com.projcast.tv.discovery.registerDialRoutes
 import com.projcast.tv.player.PlaybackManager
 import com.projcast.tv.player.PlaybackState
+import com.projcast.tv.power.ProjCastPowerService
 import com.projcast.tv.youtube.LoungeSessionClient
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -571,7 +572,12 @@ class ParityDiagServer(
                     val diag = HardwareProbe.collect(
                         appContext,
                         ssdpResponder.stats.value,
-                        loungeClient.status.value.toPublic()
+                        loungeClient.status.value.toPublic(),
+                        HardwareProbe.collectAutoOffDiagnostics(
+                            appContext,
+                            playbackManager.prefs,
+                            ProjCastPowerService.isReady()
+                        )
                     )
                     call.respond(HttpStatusCode.OK, diag)
                 }

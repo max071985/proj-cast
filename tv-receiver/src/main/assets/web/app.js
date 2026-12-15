@@ -243,10 +243,12 @@
     document.getElementById('btnGoLive').classList.toggle('hidden', !s.isLive);
 
     const remaining = s.autoOffRemainingSeconds || 0;
+    const poweringOff = !!s.autoOffPoweringOff;
     const banner = document.getElementById('autoOffBanner');
-    banner.classList.toggle('hidden', remaining <= 0);
-    if (remaining > 0) {
-      document.getElementById('autoOffBannerText').textContent = 'Turning projector off in ' + remaining + 's';
+    banner.classList.toggle('hidden', remaining <= 0 && !poweringOff);
+    if (remaining > 0 || poweringOff) {
+      document.getElementById('autoOffBannerText').textContent =
+        remaining > 0 ? ('Turning projector off in ' + remaining + 's') : 'Powering off projector...';
       document.getElementById('autoOffBannerReason').textContent = s.autoOffReason || 'Stream ended';
     }
 
