@@ -72,4 +72,18 @@ class LoungeProtocolParserTest {
         assertEquals("123-456-789-012", LoungeProtocolParser.formatPairingCode("123 456 789 012"))
         assertEquals("9999", LoungeProtocolParser.formatPairingCode("9999"))
     }
+
+    @Test
+    fun `parseGeneratedScreenCredentials parses JSON with secret and legacy plain text`() {
+        val jsonPayload = """{"screenId":"abc123def456","screenIdSecret":"secRetBase64=="}"""
+        val withSecret = LoungeProtocolParser.parseGeneratedScreenCredentials(jsonPayload)
+        assertEquals("abc123def456" to "secRetBase64==", withSecret)
+
+        val legacy = LoungeProtocolParser.parseGeneratedScreenCredentials("legacy_screen_id_123\n")
+        assertEquals("legacy_screen_id_123" to null, legacy)
+
+        assertNull(LoungeProtocolParser.parseGeneratedScreenCredentials("   "))
+        assertNull(LoungeProtocolParser.parseGeneratedScreenCredentials("""{"screenIdSecret":"onlySecret"}"""))
+        assertNull(LoungeProtocolParser.parseGeneratedScreenCredentials("{invalid json"))
+    }
 }

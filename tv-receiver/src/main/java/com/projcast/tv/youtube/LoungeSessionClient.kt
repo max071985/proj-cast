@@ -106,6 +106,9 @@ class LoungeSessionClient(
     private var activeToken: String? = null
 
     @Volatile
+    private var activeScreenIdSecret: String? = null
+
+    @Volatile
     private var lastAid: Long = 0L
     private val ofsCounter = AtomicInteger(0)
     private val ridCounter = AtomicInteger(2)
@@ -147,6 +150,7 @@ class LoungeSessionClient(
             stateSyncJob = null
             activeSid = null
             activeGsessionId = null
+            activeScreenIdSecret = null
             _status.update { it.copy(connected = false) }
         }
     }
@@ -155,6 +159,7 @@ class LoungeSessionClient(
         synchronized(lifecycleLock) {
             stop()
             activeToken = null
+            activeScreenIdSecret = null
             cookieStore.clear()
             queueVideoIds.clear()
             queueIndex = 0
@@ -175,16 +180,23 @@ class LoungeSessionClient(
         if (clean.isBlank()) return@withContext false
 
         runCatching {
-            val screenId = ensureScreenId()
+            val (screenId, screenIdSecret) = ensureScreenCredentials()
             val token = activeToken ?: fetchLoungeToken(screenId).also { activeToken = it }
-            val body = FormBody.Builder()
+            val bodyBuilder = FormBody.Builder()
                 .add("pairing_code", clean)
                 .add("screen_id", screenId)
                 .add("screen_name", prefs.deviceName)
                 .add("lounge_token", token)
-                .add("access_type", "temporary")
+                .add("access_type", "permanent")
                 .add("app", "youtube-desktop")
-                .build()
+                .add("device_id", prefs.deviceUuid)
+            if (!screenIdSecret.isNullOrBlank()) {
+                bodyBuilder
+                    .add("screenId", screenId)
+                    .add("screenIdSecret", screenIdSecret)
+                    .add("enforce_screen_id_secret_validation", "true")
+            }
+            val body = bodyBuilder.build()
             val req = Request.Builder()
                 .url("https://www.youtube.com/api/lounge/pairing/register_pairing_code")
                 .post(body)
@@ -213,11 +225,12 @@ class LoungeSessionClient(
     private suspend fun runConnectionLoop() {
         val backoffMs = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L, 30_000L)
         var attempt = 0
+        var consecutiveAuthFailures = 0
         var tokenFetchedAtMs = 0L
 
         while (currentCoroutineContext().isActive) {
             try {
-                val screenId = ensureScreenId()
+                val (screenId, screenIdSecret) = ensureScreenCredentials()
                 val now = System.currentTimeMillis()
                 val token = if (activeToken == null || now - tokenFetchedAtMs > 20 * 60_000L) {
                     fetchLoungeToken(screenId).also {
@@ -228,7 +241,7 @@ class LoungeSessionClient(
                     activeToken!!
                 }
 
-                val pairingCode = runCatching { fetchPairingCode(screenId, token) }.getOrNull()
+                val pairingCode = runCatching { fetchPairingCode(screenId, screenIdSecret, token) }.getOrNull()
 
                 _status.update {
                     it.copy(
@@ -241,26 +254,35 @@ class LoungeSessionClient(
 
                 cookieStore.clear()
                 lastAid = 0L
-                val (sid, gsessionId) = performInitialBind(token)
+                val (sid, gsessionId) = performInitialBind(token, screenIdSecret)
                 activeSid = sid
                 activeGsessionId = gsessionId
+                activeScreenIdSecret = screenIdSecret
                 ofsCounter.set(0)
                 ridCounter.set(2)
                 attempt = 0
+                consecutiveAuthFailures = 0
 
                 _status.update { it.copy(connected = true, lastError = null) }
                 pushNowPlayingAndState(playbackManager.state.value)
 
-                runLongPoll(sid, gsessionId, token)
+                runLongPoll(sid, gsessionId, token, screenIdSecret)
             } catch (e: CancellationException) {
                 throw e
             } catch (t: Throwable) {
                 if (!currentCoroutineContext().isActive) break
                 activeSid = null
                 activeGsessionId = null
+                activeScreenIdSecret = null
                 val msg = "${t.javaClass.simpleName}: ${t.message}"
-                if (msg.contains("400") || msg.contains("401") || msg.contains("410")) {
+                if (msg.contains("400") || msg.contains("401") || msg.contains("403") || msg.contains("410")) {
                     activeToken = null
+                    consecutiveAuthFailures++
+                    if (msg.contains("403") || consecutiveAuthFailures >= 2) {
+                        prefs.loungeScreenId = null
+                        prefs.loungeScreenIdSecret = null
+                        consecutiveAuthFailures = 0
+                    }
                 }
                 _status.update {
                     it.copy(
@@ -275,21 +297,27 @@ class LoungeSessionClient(
         }
     }
 
-    private fun ensureScreenId(): String {
-        prefs.loungeScreenId?.let { return it }
+    private fun ensureScreenCredentials(): Pair<String, String?> {
+        val existingId = prefs.loungeScreenId
+        val existingSecret = prefs.loungeScreenIdSecret
+        if (!existingId.isNullOrBlank() && !existingSecret.isNullOrBlank()) {
+            return existingId to existingSecret
+        }
         val req = Request.Builder()
-            .url("https://www.youtube.com/api/lounge/pairing/generate_screen_id")
+            .url("https://www.youtube.com/api/lounge/pairing/generate_screen_id?enable_screen_id_secret_generation=true")
             .get()
             .build()
-        val id = controlClient.newCall(req).execute().use { resp ->
+        val raw = controlClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 throw IllegalStateException("generate_screen_id HTTP ${resp.code}")
             }
             readBoundedBody(resp, 4096).trim()
         }
-        if (id.isBlank()) throw IllegalStateException("Empty screenId from YouTube")
-        prefs.loungeScreenId = id
-        return id
+        val parsed = LoungeProtocolParser.parseGeneratedScreenCredentials(raw)
+            ?: throw IllegalStateException("Empty or invalid screenId from YouTube")
+        prefs.loungeScreenId = parsed.first
+        prefs.loungeScreenIdSecret = parsed.second
+        return parsed
     }
 
     private fun fetchLoungeToken(screenId: String): String {
@@ -317,14 +345,21 @@ class LoungeSessionClient(
             ?: throw IllegalStateException("Missing loungeToken")
     }
 
-    private fun fetchPairingCode(screenId: String, token: String): String {
-        val body = FormBody.Builder()
-            .add("access_type", "temporary")
+    private fun fetchPairingCode(screenId: String, screenIdSecret: String?, token: String): String {
+        val bodyBuilder = FormBody.Builder()
+            .add("access_type", "permanent")
             .add("app", "youtube-desktop")
             .add("lounge_token", token)
             .add("screen_id", screenId)
             .add("screen_name", prefs.deviceName)
-            .build()
+            .add("device_id", prefs.deviceUuid)
+        if (!screenIdSecret.isNullOrBlank()) {
+            bodyBuilder
+                .add("screenId", screenId)
+                .add("screenIdSecret", screenIdSecret)
+                .add("enforce_screen_id_secret_validation", "true")
+        }
+        val body = bodyBuilder.build()
         val req = Request.Builder()
             .url("https://www.youtube.com/api/lounge/pairing/get_pairing_code?ctx=pair")
             .post(body)
@@ -338,8 +373,8 @@ class LoungeSessionClient(
         return LoungeProtocolParser.formatPairingCode(raw)
     }
 
-    private fun performInitialBind(token: String): Pair<String, String> {
-        val url = "https://www.youtube.com/api/lounge/bc/bind".toHttpUrl().newBuilder()
+    private fun performInitialBind(token: String, screenIdSecret: String?): Pair<String, String> {
+        val urlBuilder = "https://www.youtube.com/api/lounge/bc/bind".toHttpUrl().newBuilder()
             .addQueryParameter("RID", "1")
             .addQueryParameter("CVER", "1")
             .addQueryParameter("VER", "8")
@@ -352,7 +387,12 @@ class LoungeSessionClient(
             .addQueryParameter("loungeIdToken", token)
             .addQueryParameter("mdx-version", "2")
             .addQueryParameter("ui", "false")
-            .build()
+        if (!screenIdSecret.isNullOrBlank()) {
+            urlBuilder
+                .addQueryParameter("screenIdSecret", screenIdSecret)
+                .addQueryParameter("enforce_screen_id_secret_validation", "true")
+        }
+        val url = urlBuilder.build()
 
         val body = FormBody.Builder()
             .add("count", "0")
@@ -382,9 +422,14 @@ class LoungeSessionClient(
         return sid to gsessionId
     }
 
-    private suspend fun runLongPoll(sid: String, gsessionId: String, token: String) {
+    private suspend fun runLongPoll(
+        sid: String,
+        gsessionId: String,
+        token: String,
+        screenIdSecret: String?
+    ) {
         while (currentCoroutineContext().isActive) {
-            val url = "https://www.youtube.com/api/lounge/bc/bind".toHttpUrl().newBuilder()
+            val urlBuilder = "https://www.youtube.com/api/lounge/bc/bind".toHttpUrl().newBuilder()
                 .addQueryParameter("RID", "rpc")
                 .addQueryParameter("SID", sid)
                 .addQueryParameter("CI", "0")
@@ -398,7 +443,12 @@ class LoungeSessionClient(
                 .addQueryParameter("name", prefs.deviceName)
                 .addQueryParameter("app", "youtube-desktop")
                 .addQueryParameter("loungeIdToken", token)
-                .build()
+            if (!screenIdSecret.isNullOrBlank()) {
+                urlBuilder
+                    .addQueryParameter("screenIdSecret", screenIdSecret)
+                    .addQueryParameter("enforce_screen_id_secret_validation", "true")
+            }
+            val url = urlBuilder.build()
 
             val req = Request.Builder()
                 .url(url)
@@ -570,6 +620,7 @@ class LoungeSessionClient(
         pushNowPlayingAndState(playbackManager.state.value)
         if (rotateScreenId) {
             prefs.loungeScreenId = null
+            prefs.loungeScreenIdSecret = null
             resetAndReconnect()
         }
     }
@@ -667,11 +718,12 @@ class LoungeSessionClient(
                 val sid = activeSid ?: return@withLock
                 val gsessionId = activeGsessionId ?: return@withLock
                 val token = activeToken ?: return@withLock
+                val screenIdSecret = activeScreenIdSecret
 
                 runCatching {
                     val rid = ridCounter.getAndIncrement()
                     val ofs = ofsCounter.getAndIncrement()
-                    val url = "https://www.youtube.com/api/lounge/bc/bind".toHttpUrl().newBuilder()
+                    val urlBuilder = "https://www.youtube.com/api/lounge/bc/bind".toHttpUrl().newBuilder()
                         .addQueryParameter("RID", rid.toString())
                         .addQueryParameter("SID", sid)
                         .addQueryParameter("AID", lastAid.toString())
@@ -683,7 +735,12 @@ class LoungeSessionClient(
                         .addQueryParameter("name", prefs.deviceName)
                         .addQueryParameter("app", "youtube-desktop")
                         .addQueryParameter("loungeIdToken", token)
-                        .build()
+                    if (!screenIdSecret.isNullOrBlank()) {
+                        urlBuilder
+                            .addQueryParameter("screenIdSecret", screenIdSecret)
+                            .addQueryParameter("enforce_screen_id_secret_validation", "true")
+                    }
+                    val url = urlBuilder.build()
 
                     val form = FormBody.Builder()
                         .add("count", "1")

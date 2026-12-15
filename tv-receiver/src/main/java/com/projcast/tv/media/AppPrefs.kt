@@ -175,6 +175,7 @@ class AppPrefs(context: Context) {
             .putString(KEY_DEVICE_UUID, nextUuid)
             .apply()
         loungeScreenId = null
+        loungeScreenIdSecret = null
         clearSessionTokens()
     }
 
@@ -189,6 +190,12 @@ class AppPrefs(context: Context) {
         get() = SecretStore.getSecret(prefs, KEY_LOUNGE_SCREEN_ID)
         set(value) {
             SecretStore.putSecret(prefs, KEY_LOUNGE_SCREEN_ID, value?.trim())
+        }
+
+    var loungeScreenIdSecret: String?
+        get() = SecretStore.getSecret(prefs, KEY_LOUNGE_SCREEN_ID_SECRET)
+        set(value) {
+            SecretStore.putSecret(prefs, KEY_LOUNGE_SCREEN_ID_SECRET, value?.trim())
         }
 
     var maxHeight: Int
@@ -345,6 +352,7 @@ class AppPrefs(context: Context) {
         private const val MAX_AUTO_OFF_HISTORY = 6
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_LOUNGE_SCREEN_ID = "lounge_screen_id"
+        private const val KEY_LOUNGE_SCREEN_ID_SECRET = "lounge_screen_id_secret"
         private const val KEY_MAX_HEIGHT = "max_height"
         private const val KEY_TWITCH_CLIENT_ID = "twitch_client_id"
         private const val KEY_TWITCH_SHA256 = "twitch_sha256"

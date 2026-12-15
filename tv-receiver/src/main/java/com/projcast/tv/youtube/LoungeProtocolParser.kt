@@ -104,4 +104,19 @@ object LoungeProtocolParser {
         if (digits.length != 12) return raw.trim()
         return digits.chunked(3).joinToString("-")
     }
+
+    fun parseGeneratedScreenCredentials(raw: String): Pair<String, String?>? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (!trimmed.startsWith("{")) {
+            return trimmed to null
+        }
+        val obj = runCatching { json.parseToJsonElement(trimmed) }.getOrNull() as? JsonObject
+            ?: return null
+        val screenId = (obj["screenId"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+        val secret = (obj["screenIdSecret"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        return screenId to secret
+    }
 }
